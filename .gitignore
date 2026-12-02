@@ -1,0 +1,10 @@
+/.direnv/
+/.jj/cache/
+.envrc.local
+__pycache__/
+*.py[cod]
+# The wrapper writes the environment file; the repository carries no flake.
+/.envrc
+# A wrapper holds no target/: builds go to the repository's own.
+/target
+/target-musl
