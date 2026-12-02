@@ -1,6 +1,7 @@
 //! Art-directed sky dome, sun, haze and ambient light, driven by the time-of-day
 //! key track. Ported from the reference's atmosphere and lighting modules.
 
+use bevy::image::{CompressedImageFormats, Image, ImageSampler, ImageType};
 use bevy::light::CascadeShadowConfigBuilder;
 use bevy::prelude::*;
 
@@ -26,6 +27,94 @@ pub struct SkyState {
 pub struct SkyDome;
 
 #[derive(Component)]
+pub struct CloudDome;
+
+/// The exact upstream noise sheet, remapped into a soft equirectangular cloud
+/// coverage mask. The sheet tiles, so the seam closes.
+pub fn build_cloud_texture() -> Image {
+    let png = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/textures/noise.png"
+    ));
+    let source = Image::from_buffer(
+        png,
+        ImageType::Extension("png"),
+        CompressedImageFormats::NONE,
+        false,
+        ImageSampler::linear(),
+        bevy::asset::RenderAssetUsages::MAIN_WORLD,
+    )
+    .expect("noise texture");
+    let src = source.data.as_ref().expect("noise pixels");
+    let width = 1024usize;
+    let height = 512usize;
+    let mut out = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let v = y as f32 / height as f32;
+        for x in 0..width {
+            let u = x as f32 / width as f32;
+            let sample = |su: f32, sv: f32| {
+                let sx = ((su * 512.0) as isize).rem_euclid(512) as usize;
+                let sy = ((sv * 512.0) as isize).rem_euclid(512) as usize;
+                src[(sy * 512 + sx) * 4] as f32 / 255.0
+            };
+            let broad = sample(u * 2.0, v * 1.0);
+            let detail = sample(u * 5.0 + 0.13, v * 2.5 + 0.37);
+            let value = broad * 0.72 + detail * 0.28;
+            let alpha = smoothstep(0.56, 0.78, value);
+            let o = (y * width + x) * 4;
+            out[o] = 255;
+            out[o + 1] = 255;
+            out[o + 2] = 255;
+            out[o + 3] = (alpha * 255.0) as u8;
+        }
+    }
+    Image::new(
+        bevy::render::render_resource::Extent3d {
+            width: width as u32,
+            height: height as u32,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        out,
+        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    )
+}
+
+pub fn build_cloud_mesh() -> Mesh {
+    let mut mb = MeshBuilder::with_capacity(5000);
+    let rings = 20;
+    let segments = 64;
+    let radius = 8000.0;
+    for r in 0..rings {
+        let phi0 = r as f32 / rings as f32 * std::f32::consts::PI;
+        let phi1 = (r + 1) as f32 / rings as f32 * std::f32::consts::PI;
+        for s in 0..segments {
+            let t0 = s as f32 / segments as f32 * std::f32::consts::TAU;
+            let t1 = (s + 1) as f32 / segments as f32 * std::f32::consts::TAU;
+            let point = |phi: f32, theta: f32| {
+                Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin()) * radius
+            };
+            let a = point(phi0, t0);
+            let b = point(phi0, t1);
+            let c = point(phi1, t1);
+            let d = point(phi1, t0);
+            let uv = |phi: f32, theta: f32| {
+                Vec2::new(theta / std::f32::consts::TAU, phi / std::f32::consts::PI)
+            };
+            let ia = mb.vertex_uv(a, Vec3::Y, [1.0, 1.0, 1.0], uv(phi0, t0));
+            let ib = mb.vertex_uv(b, Vec3::Y, [1.0, 1.0, 1.0], uv(phi0, t1));
+            let ic = mb.vertex_uv(c, Vec3::Y, [1.0, 1.0, 1.0], uv(phi1, t1));
+            let id = mb.vertex_uv(d, Vec3::Y, [1.0, 1.0, 1.0], uv(phi1, t0));
+            mb.add_index_triangle(ia, ib, ic);
+            mb.add_index_triangle(ia, ic, id);
+        }
+    }
+    mb.build()
+}
+
+#[derive(Component)]
 pub struct SunLight;
 
 #[derive(Component)]
@@ -36,6 +125,7 @@ pub struct SkyRefs {
     pub water: Handle<StandardMaterial>,
     pub lamp: Handle<StandardMaterial>,
     pub window: Handle<StandardMaterial>,
+    pub cloud: Handle<StandardMaterial>,
 }
 
 pub fn sun_direction(elevation_deg: f32) -> Vec3 {
@@ -90,8 +180,8 @@ pub fn sky_color(dir: Vec3, p: &Params) -> [f32; 3] {
     // Sun disc: a white-hot core melting into a wide halo.
     let ang = (dir - sun).length();
     let sun_visible = ((p.sun_elevation + 1.0) / 2.0).clamp(0.0, 1.0);
-    let core = (-(ang * ang) / (0.0082 * 0.0082)).exp() * 24.0;
-    let halo = (-ang / 0.019).exp() * 2.6 + (-ang / 0.075).exp() * 0.42;
+    let core = (-(ang * ang) / (0.0082 * 0.0082)).exp() * 11.0;
+    let halo = (-ang / 0.019).exp() * 1.5 + (-ang / 0.075).exp() * 0.26;
     let tint = mix3(p.sun_color, [1.0, 0.93, 0.82], (-ang * 70.0).exp() * 0.55);
     let disc = (core + halo) * sun_visible * smoothstep(-0.004, 0.006, el);
     for c in 0..3 {

@@ -140,21 +140,23 @@ fn label(parent: &mut ChildSpawnerCommands, text: &str, size: f32, color: Color)
         .id()
 }
 
-pub fn setup_hud(mut commands: Commands) {
+pub fn setup_hud(mut commands: Commands, capture: Option<Res<crate::app::CaptureCamera>>) {
     let ink = Color::srgb(0.965, 0.925, 0.855);
     let gold = Color::srgb(0.851, 0.710, 0.431);
     let dim = Color::srgba(0.965, 0.925, 0.855, 0.78);
-    commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                width: percent(100),
-                height: percent(100),
-                ..default()
-            },
-            HudRoot,
-        ))
-        .with_children(|root| {
+    let mut root = commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            width: percent(100),
+            height: percent(100),
+            ..default()
+        },
+        HudRoot,
+    ));
+    if let Some(camera) = capture {
+        root.insert(UiTargetCamera(camera.0));
+    }
+    root.with_children(|root| {
             // top left: the hour, the phase and the weather
             root.spawn((
                 Node {

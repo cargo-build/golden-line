@@ -12,6 +12,7 @@ pub struct MeshBuilder {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     colors: Vec<[f32; 4]>,
+    uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
 }
 
@@ -25,6 +26,7 @@ impl MeshBuilder {
             positions: Vec::with_capacity(verts),
             normals: Vec::with_capacity(verts),
             colors: Vec::with_capacity(verts),
+            uvs: Vec::with_capacity(verts),
             indices: Vec::with_capacity(verts * 2),
         }
     }
@@ -34,10 +36,20 @@ impl MeshBuilder {
     }
 
     pub fn vertex(&mut self, position: Vec3, normal: Vec3, color: [f32; 3]) -> u32 {
+        self.vertex_uv(
+            position,
+            normal,
+            color,
+            Vec2::new(position.x / 16.0, position.z / 16.0),
+        )
+    }
+
+    pub fn vertex_uv(&mut self, position: Vec3, normal: Vec3, color: [f32; 3], uv: Vec2) -> u32 {
         let index = self.positions.len() as u32;
         self.positions.push(position.to_array());
         self.normals.push(normal.to_array());
         self.colors.push([color[0], color[1], color[2], 1.0]);
+        self.uvs.push(uv.to_array());
         index
     }
 
@@ -70,6 +82,24 @@ impl MeshBuilder {
         let ib = self.vertex(b, normal, color);
         let ic = self.vertex(c, normal, color);
         let id = self.vertex(d, normal, color);
+        self.indices.extend_from_slice(&[ia, ib, ic, ia, ic, id]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn quad_uv(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        c: Vec3,
+        d: Vec3,
+        normal: Vec3,
+        color: [f32; 3],
+        uv: [Vec2; 4],
+    ) {
+        let ia = self.vertex_uv(a, normal, color, uv[0]);
+        let ib = self.vertex_uv(b, normal, color, uv[1]);
+        let ic = self.vertex_uv(c, normal, color, uv[2]);
+        let id = self.vertex_uv(d, normal, color, uv[3]);
         self.indices.extend_from_slice(&[ia, ib, ic, ia, ic, id]);
     }
 
@@ -205,36 +235,6 @@ impl MeshBuilder {
         self.triangle(eave_r1, eave_l1, ridge1, shade(color, 0.75));
     }
 
-    /// A low-poly sphere, used for broadleaf canopies and coal heaps.
-    pub fn add_sphere(
-        &mut self,
-        center: Vec3,
-        radius: f32,
-        rings: usize,
-        segments: usize,
-        color: [f32; 3],
-    ) {
-        for r in 0..rings {
-            let p0 = r as f32 / rings as f32 * std::f32::consts::PI;
-            let p1 = (r + 1) as f32 / rings as f32 * std::f32::consts::PI;
-            for s in 0..segments {
-                let t0 = s as f32 / segments as f32 * std::f32::consts::TAU;
-                let t1 = (s + 1) as f32 / segments as f32 * std::f32::consts::TAU;
-                let v = |phi: f32, theta: f32| {
-                    center
-                        + Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin())
-                            * radius
-                };
-                let a = v(p0, t0);
-                let b = v(p0, t1);
-                let c = v(p1, t1);
-                let d = v(p1, t0);
-                let n = (a - center).normalize_or_zero();
-                self.quad_n(a, b, c, d, n, color);
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn quad4(
         &mut self,
@@ -275,6 +275,7 @@ impl MeshBuilder {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions.clone());
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals.clone());
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs.clone());
         mesh.insert_indices(Indices::U32(self.indices.clone()));
         mesh
     }

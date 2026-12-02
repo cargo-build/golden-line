@@ -247,17 +247,20 @@ pub fn pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState, dt
 fn drone_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState) -> ShotPose {
     let opening_end = world.track.s_of_z_at(2110.0) + 200.0;
     if ride.s_front < opening_end && ride.s_front > world.track.s_of_z_at(1500.0) {
+        // The composed opening: a low lens behind the engine's left shoulder, holding
+        // the horizon and the engine on the marks the reference uses.
         let u = 0.5 - 0.5 * (std::f32::consts::PI * (state.drone_t / 11.0).min(1.0)).cos();
         let drift = (state.drone_t - 11.0).max(0.0);
-        let a = lerp(0.0, -2.0, u) + 10.0 * (drift * 0.07).sin();
-        let l = lerp(29.0, 26.0, u) + 3.0 * (drift * 0.053).sin();
-        let h = lerp(4.8, 4.3, u) + 1.1 * (drift * 0.041).sin();
-        let back = 10.0 + a;
-        let position = train.point_along(world, ride.s_front, back, l, h);
-        let target = train.point_along(world, ride.s_front, back, 0.0, 2.5);
+        let along = lerp(-15.5, -18.0, u) + 14.0 * (drift * 0.07).sin();
+        let lat = lerp(19.0, 17.2, u) + 3.0 * (drift * 0.053).sin();
+        let up = lerp(3.5, 3.15, u) + 1.1 * (drift * 0.041).sin();
+        let position = train.point_along(world, ride.s_front, 13.0 - along, -lat, up);
+        let engine = train.point_along(world, ride.s_front, 6.3, 0.0, 2.2);
+        let ex = lerp(0.65, 0.675, u);
+        let hz = lerp(0.44, 0.455, u);
         return ShotPose {
             position,
-            target,
+            target: marked_target(position, engine, 33.0, ex, hz, true),
             up: Vec3::Y,
             fov: 33.0,
             interior: false,
@@ -277,14 +280,43 @@ fn drone_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState) 
     );
     let floor = world.terrain.height(position.x, position.z, false) + 5.5;
     position.y = position.y.max(floor);
-    let target = Vec3::new(f.x, f.y + 2.6, f.z);
+    let aim = Vec3::new(f.x, f.y + 2.6, f.z);
     ShotPose {
         position,
-        target,
+        target: marked_target(position, aim, 34.0, 0.65, 0.64, false),
         up: Vec3::Y,
         fov: 34.0,
         interior: false,
     }
+}
+
+/// Turn the aim point so the subject lands on a chosen screen mark. With
+/// `horizon` the pitch is taken from the horizon mark; otherwise the subject's
+/// own level sets the pitch and `mark_y` offsets it.
+fn marked_target(
+    position: Vec3,
+    aim: Vec3,
+    fov: f32,
+    mark_x: f32,
+    mark_y: f32,
+    horizon: bool,
+) -> Vec3 {
+    let tan_v = (fov * std::f32::consts::PI / 360.0).tan();
+    let tan_h = tan_v * (16.0 / 9.0);
+    let delta = aim - position;
+    let yaw = delta.x.atan2(delta.z) + ((mark_x * 2.0 - 1.0) * tan_h).atan();
+    let level = delta.y.atan2(delta.x.hypot(delta.z));
+    let pitch = if horizon {
+        ((mark_y * 2.0 - 1.0) * tan_v).atan()
+    } else {
+        level + ((mark_y * 2.0 - 1.0) * tan_v).atan()
+    };
+    position
+        + Vec3::new(
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        ) * 40.0
 }
 
 fn trackside_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState) -> ShotPose {

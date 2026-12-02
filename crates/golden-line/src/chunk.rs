@@ -18,185 +18,44 @@ use crate::terrain::Terrain;
 use crate::world::World;
 
 const ROW_STEP: f32 = 2.5;
-const COLUMNS: &[f32] = &[
-    -2600.0,
-    -2472.0,
-    -2346.0,
-    -2222.0,
-    -2102.0,
-    -1986.0,
-    -1874.0,
-    -1766.0,
-    -1662.0,
-    -1562.0,
-    -1466.0,
-    -1374.0,
-    -1286.0,
-    -1202.0,
-    -1122.0,
-    -1046.0,
-    -974.0,
-    -906.0,
-    -842.0,
-    -782.0,
-    -724.0,
-    -670.0,
-    -620.0,
-    -574.0,
-    -532.0,
-    -494.0,
-    -460.0,
-    -430.0,
-    -404.0,
-    -382.0,
-    -362.0,
-    -344.0,
-    -328.0,
-    -313.0,
-    -299.0,
-    -286.0,
-    -273.5,
-    -261.0,
-    -249.0,
-    -237.5,
-    -226.0,
-    -215.0,
-    -204.5,
-    -194.0,
-    -184.0,
-    -174.0,
-    -165.0,
-    -156.0,
-    -147.5,
-    -139.0,
-    -131.0,
-    -123.0,
-    -115.5,
-    -108.0,
-    -101.0,
-    -94.0,
-    -87.5,
-    -81.0,
-    -75.0,
-    -69.0,
-    -63.5,
-    -58.0,
-    -53.0,
-    -48.5,
-    -44.0,
-    -40.0,
-    -36.0,
-    -32.5,
-    -29.0,
-    -26.0,
-    -23.0,
-    -20.4,
-    -18.0,
-    -15.8,
-    -13.8,
-    -12.0,
-    -10.4,
-    -9.0,
-    -7.8,
-    -6.6,
-    -5.5,
-    -4.6,
-    -3.8,
-    -3.1,
-    -2.6,
-    -1.6,
-    0.0,
-    1.6,
-    2.6,
-    3.1,
-    3.8,
-    4.6,
-    5.5,
-    6.6,
-    7.8,
-    9.0,
-    10.4,
-    12.0,
-    13.8,
-    15.8,
-    18.0,
-    20.4,
-    23.0,
-    26.0,
-    29.0,
-    32.5,
-    36.0,
-    40.0,
-    44.0,
-    48.5,
-    53.0,
-    58.0,
-    63.5,
-    69.0,
-    75.0,
-    81.0,
-    87.5,
-    94.0,
-    101.0,
-    108.0,
-    115.5,
-    123.0,
-    131.0,
-    139.0,
-    147.5,
-    156.0,
-    165.0,
-    174.0,
-    184.0,
-    194.0,
-    204.5,
-    215.0,
-    226.0,
-    237.5,
-    249.0,
-    261.0,
-    273.5,
-    286.0,
-    299.0,
-    313.0,
-    328.0,
-    344.0,
-    362.0,
-    382.0,
-    404.0,
-    430.0,
-    460.0,
-    494.0,
-    532.0,
-    574.0,
-    620.0,
-    670.0,
-    724.0,
-    782.0,
-    842.0,
-    906.0,
-    974.0,
-    1046.0,
-    1122.0,
-    1202.0,
-    1286.0,
-    1374.0,
-    1466.0,
-    1562.0,
-    1662.0,
-    1766.0,
-    1874.0,
-    1986.0,
-    2102.0,
-    2222.0,
-    2346.0,
-    2472.0,
-    TERRAIN_HALF_W,
-];
+fn columns() -> &'static [f32] {
+    use std::sync::OnceLock;
+    static COLUMNS: OnceLock<Vec<f32>> = OnceLock::new();
+    COLUMNS.get_or_init(|| {
+        let mut values = Vec::with_capacity(520);
+        values.push(0.0f32);
+        for d in [
+            1.6f32, 2.6, 3.1, 3.8, 4.6, 5.5, 6.6, 7.8, 9.0, 10.4, 12.0, 13.8, 15.8, 18.0, 20.4,
+            23.0, 26.0, 29.0, 32.5, 36.0, 40.0, 44.0, 48.5, 53.0, 58.0, 63.5, 69.0, 75.0, 81.0,
+            87.5, 94.0, 101.0, 108.0, 115.5, 123.0, 131.0,
+        ] {
+            values.push(d);
+            values.push(-d);
+        }
+        let mut d = 139.0f32;
+        while d < 600.0 {
+            values.push(d);
+            values.push(-d);
+            d += 6.0;
+        }
+        while d < TERRAIN_HALF_W {
+            values.push(d);
+            values.push(-d);
+            d += 8.0;
+        }
+        values.push(TERRAIN_HALF_W);
+        values.push(-TERRAIN_HALF_W);
+        values.sort_by(|a, b| a.total_cmp(b));
+        values.dedup();
+        values
+    })
+}
 
 pub struct ChunkData {
     pub z0: f32,
     pub opaque: Mesh,
+    pub leaves: Option<Mesh>,
+    pub grass: Option<Mesh>,
     pub water: Option<Mesh>,
 }
 
@@ -210,23 +69,37 @@ struct Row {
 pub fn build(world: &World, z0: f32) -> ChunkData {
     let z1 = z0 + CHUNK_LEN;
     let mut opaque = MeshBuilder::with_capacity(12_000);
+    let mut leaves = MeshBuilder::with_capacity(6_000);
+    let mut grass = MeshBuilder::with_capacity(24_000);
     let mut water = MeshBuilder::with_capacity(600);
 
     add_terrain(&mut opaque, world, z0, z1);
     add_track(&mut opaque, world, z0, z1);
     add_lineside(&mut opaque, world, z0, z1);
-    add_trees(&mut opaque, world, z0, z1);
-    add_cover(&mut opaque, world, z0, z1);
+    add_trees(&mut opaque, &mut leaves, world, z0, z1);
+    add_cover(&mut grass, world, z0, z1);
     add_bridges(&mut opaque, world, z0, z1);
     add_tunnels(&mut opaque, world, z0, z1);
     add_towns(&mut opaque, world, z0, z1);
     add_water(&mut water, world, z0, z1);
     opaque.translate(Vec3::new(0.0, 0.0, -z0));
+    leaves.translate(Vec3::new(0.0, 0.0, -z0));
+    grass.translate(Vec3::new(0.0, 0.0, -z0));
     water.translate(Vec3::new(0.0, 0.0, -z0));
 
     ChunkData {
         z0,
         opaque: opaque.build(),
+        leaves: if leaves.is_empty() {
+            None
+        } else {
+            Some(leaves.build())
+        },
+        grass: if grass.is_empty() {
+            None
+        } else {
+            Some(grass.build())
+        },
         water: if water.is_empty() {
             None
         } else {
@@ -303,12 +176,13 @@ fn add_terrain(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
         portal_pair: false,
     });
 
-    let nc = COLUMNS.len();
+    let columns = columns();
+    let nc = columns.len();
     let mut positions = vec![Vec3::ZERO; all.len() * nc];
     let mut heights = vec![0.0f32; all.len() * nc];
     for (j, row) in all.iter().enumerate() {
         let cx = world.track.x_at(row.z);
-        for (i, d) in COLUMNS.iter().enumerate() {
+        for (i, d) in columns.iter().enumerate() {
             let x = cx + d;
             let h = terrain.height(x, row.sample, true);
             heights[j * nc + i] = h;
@@ -337,7 +211,7 @@ fn add_terrain(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
             let p = positions[v];
             let ny = normals[v].y.max(0.05);
             colors[v] = terrain
-                .material_at(p.x, all[j].z, p.y, ny, COLUMNS[i], biome)
+                .material_at(p.x, all[j].z, p.y, ny, columns[i], biome)
                 .color;
         }
     }
@@ -346,7 +220,7 @@ fn add_terrain(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
         let gj = j + 1;
         let face = rows[j + 1].portal_pair;
         for i in 0..nc - 1 {
-            if face && COLUMNS[i] > -PORTAL_HALF_W - 0.01 && COLUMNS[i + 1] < PORTAL_HALF_W + 0.01 {
+            if face && columns[i] > -PORTAL_HALF_W - 0.01 && columns[i + 1] < PORTAL_HALF_W + 0.01 {
                 continue;
             }
             let idx = [
@@ -464,6 +338,10 @@ fn add_lineside(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
         if z < z0 - 4.0 || z > z1 + 4.0 {
             continue;
         }
+        // The reference clears the telegraph line from the composed opening.
+        if z > 1640.0 && z < 2160.0 {
+            continue;
+        }
         let x = world.track.x_at(z) - 5.0;
         let ground = world.terrain.height(x, z, false);
         let top = ground + 6.4;
@@ -493,116 +371,62 @@ fn add_lineside(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
     }
 }
 
-fn add_tree(mb: &mut MeshBuilder, kind: u8, base: Vec3, scale: f32, tint: f32) {
+fn cell_uv(cell: usize, cols: usize, rows: usize) -> [Vec2; 4] {
+    let col = cell % cols;
+    let row = cell / cols;
+    let u0 = col as f32 / cols as f32;
+    let u1 = (col + 1) as f32 / cols as f32;
+    let v0 = row as f32 / rows as f32;
+    let v1 = (row + 1) as f32 / rows as f32;
+    // The atlas is stored top-left; the quad is built bottom-left first.
+    [
+        Vec2::new(u0, v1),
+        Vec2::new(u1, v1),
+        Vec2::new(u1, v0),
+        Vec2::new(u0, v0),
+    ]
+}
+
+fn add_tree(
+    opaque: &mut MeshBuilder,
+    leaves: &mut MeshBuilder,
+    kind: u8,
+    base: Vec3,
+    scale: f32,
+    tint: f32,
+) {
     let trunk = lin(0x4a3522);
-    let leaf_a = lin(0x2f3a1c);
-    let leaf_b = lin(0x45501f);
-    let leaf = crate::core::mix3(leaf_a, leaf_b, tint);
-    match kind {
-        0 => {
-            // spruce: a stack of narrow tiers
-            mb.add_cylinder(
-                base + Vec3::Y * 1.0 * scale,
-                0.16 * scale,
-                1.0 * scale,
-                Vec3::Y,
-                5,
-                trunk,
-            );
-            for (i, (y, r)) in [(1.2, 1.7), (2.4, 1.35), (3.6, 1.0), (4.7, 0.62)]
-                .iter()
-                .enumerate()
-            {
-                let _ = i;
-                mb.add_cone(
-                    base + Vec3::Y * (*y * scale),
-                    r * scale,
-                    1.7 * scale,
-                    7,
-                    leaf,
-                );
-            }
-        }
-        1 => {
-            // pine: bare trunk with a high tuft
-            mb.add_cylinder(
-                base + Vec3::Y * 2.2 * scale,
-                0.18 * scale,
-                2.2 * scale,
-                Vec3::Y,
-                5,
-                trunk,
-            );
-            mb.add_cone(
-                base + Vec3::Y * 3.7 * scale,
-                1.6 * scale,
-                2.2 * scale,
-                7,
-                leaf,
-            );
-            mb.add_cone(
-                base + Vec3::Y * 4.6 * scale,
-                1.05 * scale,
-                1.6 * scale,
-                7,
-                leaf,
-            );
-        }
-        2 => {
-            // oak: broad crown
-            mb.add_cylinder(
-                base + Vec3::Y * 1.8 * scale,
-                0.24 * scale,
-                1.8 * scale,
-                Vec3::Y,
-                6,
-                trunk,
-            );
-            mb.add_sphere(base + Vec3::Y * 4.0 * scale, 2.1 * scale, 5, 7, leaf);
-            mb.add_sphere(
-                base + Vec3::new(1.1, 3.3, 0.2) * scale,
-                1.35 * scale,
-                4,
-                6,
-                leaf,
-            );
-        }
-        3 => {
-            // poplar: a tall narrow column
-            mb.add_cylinder(
-                base + Vec3::Y * 2.0 * scale,
-                0.18 * scale,
-                2.0 * scale,
-                Vec3::Y,
-                5,
-                trunk,
-            );
-            mb.add_cone(
-                base + Vec3::Y * 2.8 * scale,
-                1.15 * scale,
-                5.2 * scale,
-                7,
-                leaf,
-            );
-            mb.add_cone(
-                base + Vec3::Y * 4.2 * scale,
-                0.85 * scale,
-                3.4 * scale,
-                7,
-                leaf,
-            );
-        }
-        _ => {
-            mb.add_sphere(base + Vec3::Y * 0.8 * scale, 1.0 * scale, 4, 6, leaf);
-        }
+    let trunk_h = if kind <= 1 { 2.4 } else { 2.0 } * scale;
+    opaque.add_cylinder(
+        base + Vec3::Y * trunk_h * 0.5,
+        0.16 * scale,
+        trunk_h * 0.5,
+        Vec3::Y,
+        6,
+        trunk,
+    );
+    // Cells from the exact upstream foliage atlas (4x4): broad clumps 0-2,
+    // spruce 3/4, pine 5/6, birch 8, poplar 9, bracken 11, spruce top 12.
+    let (cell, width, height, centre) = match kind {
+        0 => (3, 3.4, 5.8, 3.1),
+        1 => (5, 3.2, 6.2, 3.4),
+        2 => (0, 4.8, 4.8, 3.0),
+        3 => (9, 2.3, 6.8, 3.4),
+        _ => (11, 2.6, 2.0, 0.9),
+    };
+    let uv = cell_uv(cell, 4, 4);
+    let c = [0.92 + 0.08 * tint, 0.92 + 0.08 * tint, 0.92 + 0.08 * tint];
+    for angle in [0.0f32, std::f32::consts::FRAC_PI_2] {
+        let dir = Vec3::new(angle.cos(), 0.0, angle.sin());
+        let a = base + dir * (-width * 0.5) + Vec3::Y * (centre - height * 0.5);
+        let b = base + dir * (width * 0.5) + Vec3::Y * (centre - height * 0.5);
+        let cc = base + dir * (width * 0.5) + Vec3::Y * (centre + height * 0.5);
+        let d = base + dir * (-width * 0.5) + Vec3::Y * (centre + height * 0.5);
+        leaves.quad_uv(a, b, cc, d, Vec3::Y, c, uv);
     }
 }
 
 fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
-    let wheat_a = lin(0xc49a44);
-    let wheat_b = lin(0xe0c070);
-    let grass_a = lin(0x566a26);
-    let grass_b = lin(0x758032);
     let mut z = z0;
     while z < z1 {
         let mut d = -58.0;
@@ -618,31 +442,43 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                     d += 1.4;
                     continue;
                 }
-                let (color, tall) = match field.kind {
-                    0 => (crate::core::mix3(wheat_a, wheat_b, field.tint), 0.92),
-                    1 | 4 => (crate::core::mix3(grass_a, grass_b, field.tint), 0.38),
-                    5 => (crate::core::mix3(grass_a, grass_b, field.tint), 0.5),
-                    _ => (grass_a, 0.26),
-                };
                 let jitter = hash_float((x * 11.0) as i32, (z * 11.0) as i32, 41);
-                if jitter < 0.08 {
+                if jitter < 0.06 {
                     d += 1.4;
                     continue;
                 }
-                let width = if field.kind == 0 { 0.05 } else { 0.09 };
                 let bj = hash_float((x * 13.0) as i32, (z * 13.0) as i32, 43);
-                let hh = tall * (0.7 + 0.6 * bj);
-                let base = Vec3::new(x, h, z);
                 let angle =
                     hash_float((x * 5.0) as i32, (z * 5.0) as i32, 42) * std::f32::consts::PI;
                 let dir = Vec3::new(angle.cos(), 0.0, angle.sin());
-                let lean = dir * (0.06 + 0.12 * bj);
-                let a = base - dir * width;
-                let b = base + dir * width;
-                let at = base + Vec3::Y * hh + lean;
-                let bt = base + Vec3::Y * hh + lean;
-                let c = [color[0] * 0.8, color[1] * 0.8, color[2] * 0.8];
-                mb.quad_n(a, b, bt, at, Vec3::Y, c);
+                let (u0, v0, u1, v1, width, height) = if field.kind == 0 {
+                    (0.0, 0.5, 1.0, 0.75, 1.5, 0.95)
+                } else {
+                    (0.0, 0.75, 1.0, 1.0, 1.25, 0.55)
+                };
+                let height = height * (0.8 + 0.4 * bj);
+                let wheat_a = lin(0xc49a44);
+                let wheat_b = lin(0xe0c070);
+                let grass_a = lin(0x566a26);
+                let grass_b = lin(0x758032);
+                let color = match field.kind {
+                    0 => crate::core::mix3(wheat_a, wheat_b, field.tint),
+                    1 | 4 => crate::core::mix3(grass_a, grass_b, field.tint),
+                    _ => grass_a,
+                };
+                let color = [color[0] * 1.15, color[1] * 1.15, color[2] * 1.15];
+                let base = Vec3::new(x, h, z);
+                let a = base - dir * (width * 0.5);
+                let b = base + dir * (width * 0.5);
+                let c = base + Vec3::Y * height + dir * (width * 0.5);
+                let d = base + Vec3::Y * height - dir * (width * 0.5);
+                let uv = [
+                    Vec2::new(u0, v1),
+                    Vec2::new(u1, v1),
+                    Vec2::new(u1, v0),
+                    Vec2::new(u0, v0),
+                ];
+                mb.quad_uv(a, b, c, d, Vec3::Y, color, uv);
             }
             d += if opening { 1.4 } else { 2.2 };
         }
@@ -654,7 +490,7 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
     }
 }
 
-fn add_trees(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
+fn add_trees(opaque: &mut MeshBuilder, leaves: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
     let terrain = &world.terrain;
     let mut z = z0 - TREE_CELL;
     while z < z1 + TREE_CELL {
@@ -689,7 +525,8 @@ fn add_trees(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                     };
                     let scale = 0.75 + hash_float(ix, iz, 28) * 0.7;
                     add_tree(
-                        mb,
+                        opaque,
+                        leaves,
                         kind,
                         Vec3::new(x, h, cell_z),
                         scale,
@@ -747,7 +584,7 @@ fn add_trees(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
         }
         let x = world.track.x_at(*z) + d;
         let h = world.terrain.height(x, *z, true);
-        add_tree(mb, *kind, Vec3::new(x, h, *z), *scale, 0.4);
+        add_tree(opaque, leaves, *kind, Vec3::new(x, h, *z), *scale, 0.4);
     }
 
     // Keep the opening's crop clear of stray saplings.

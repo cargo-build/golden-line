@@ -26,6 +26,9 @@ pub struct TrainMaterials {
     pub coal: Handle<StandardMaterial>,
     pub red: Handle<StandardMaterial>,
     pub window: Handle<StandardMaterial>,
+    pub names: [Handle<StandardMaterial>; 5],
+    pub plate: Handle<StandardMaterial>,
+    pub crest: Handle<StandardMaterial>,
 }
 
 #[derive(Resource, Default)]
@@ -33,6 +36,7 @@ pub struct TrainMeshes {
     pub cube: Handle<Mesh>,
     pub cylinder: Handle<Mesh>,
     pub sphere: Handle<Mesh>,
+    pub quad: Handle<Mesh>,
 }
 
 #[derive(Component)]
@@ -46,7 +50,10 @@ pub struct VehicleRoot {
     pub index: usize,
 }
 
-pub fn setup_materials(materials: &mut Assets<StandardMaterial>) -> TrainMaterials {
+pub fn setup_materials(
+    materials: &mut Assets<StandardMaterial>,
+    asset_server: &AssetServer,
+) -> TrainMaterials {
     let green = simple(materials, lin(0x2c4d3b), 0.1, 0.55);
     let black = simple(materials, lin(0x1b1a19), 0.2, 0.6);
     let brass = simple(materials, lin(0xb98a3e), 0.9, 0.32);
@@ -75,6 +82,27 @@ pub fn setup_materials(materials: &mut Assets<StandardMaterial>) -> TrainMateria
     });
     let coal = simple(materials, lin(0x171514), 0.0, 0.9);
     let red = simple(materials, lin(0x7a2018), 0.0, 0.6);
+    let decals = asset_server.load("textures/train-decals.png");
+    let mut decal = |rect: (f32, f32, f32, f32)| {
+        materials.add(StandardMaterial {
+            base_color_texture: Some(decals.clone()),
+            base_color: Color::WHITE,
+            metallic: 0.55,
+            perceptual_roughness: 0.38,
+            alpha_mode: AlphaMode::Mask(0.35),
+            cull_mode: None,
+            uv_transform: bevy::math::Affine2::from_scale_angle_translation(
+                Vec2::new(rect.2 / 2048.0, rect.3 / 1024.0),
+                0.0,
+                Vec2::new(rect.0 / 2048.0, rect.1 / 1024.0),
+            ),
+            ..default()
+        })
+    };
+    // The five name rows (760 x 96 px, 104 px apart) and the loco plate.
+    let names = std::array::from_fn(|k| decal((0.0, 112.0 + k as f32 * 104.0, 760.0, 96.0)));
+    let plate = decal((1696.0, 0.0, 256.0, 112.0));
+    let crest = decal((1296.0, 0.0, 384.0, 384.0));
     TrainMaterials {
         green,
         black,
@@ -90,6 +118,9 @@ pub fn setup_materials(materials: &mut Assets<StandardMaterial>) -> TrainMateria
         coal,
         red,
         window,
+        names,
+        plate,
+        crest,
     }
 }
 
@@ -98,6 +129,28 @@ pub fn setup_meshes(meshes: &mut Assets<Mesh>) -> TrainMeshes {
         cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         cylinder: meshes.add(Cylinder::new(1.0, 1.0)),
         sphere: meshes.add(Sphere::new(1.0)),
+        quad: {
+            let mut mb = crate::mesh::MeshBuilder::with_capacity(4);
+            let a = Vec3::new(-0.5, -0.5, 0.0);
+            let b = Vec3::new(0.5, -0.5, 0.0);
+            let c = Vec3::new(0.5, 0.5, 0.0);
+            let d = Vec3::new(-0.5, 0.5, 0.0);
+            mb.quad_uv(
+                a,
+                b,
+                c,
+                d,
+                Vec3::Z,
+                [1.0, 1.0, 1.0],
+                [
+                    Vec2::new(0.0, 1.0),
+                    Vec2::new(1.0, 1.0),
+                    Vec2::new(1.0, 0.0),
+                    Vec2::new(0.0, 0.0),
+                ],
+            );
+            meshes.add(mb.build())
+        },
     }
 }
 
@@ -151,6 +204,24 @@ fn cyl(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decal(
+    p: &mut ChildSpawnerCommands,
+    meshes: &TrainMeshes,
+    material: &Handle<StandardMaterial>,
+    pos: Vec3,
+    rotation: Quat,
+    scale: Vec2,
+) {
+    p.spawn((
+        Mesh3d(meshes.quad.clone()),
+        MeshMaterial3d(material.clone()),
+        Transform::from_translation(pos)
+            .with_rotation(rotation)
+            .with_scale(Vec3::new(scale.x, scale.y, 1.0)),
+    ));
+}
+
 fn wheel(
     parent: &mut ChildSpawnerCommands,
     meshes: &TrainMeshes,
@@ -176,6 +247,18 @@ fn wheel(
             .with_scale(Vec3::new(radius * 0.25, 0.14, radius * 0.25))
             .with_rotation(base),
     ));
+    // Spokes make a driver read as a wheel rather than a disc.
+    for k in 0..8 {
+        let angle = k as f32 * std::f32::consts::FRAC_PI_4;
+        part(
+            parent,
+            meshes,
+            &materials.black,
+            position,
+            Vec3::new(radius * 0.82, 0.055, 0.075),
+            base * Quat::from_rotation_y(angle),
+        );
+    }
     entity
 }
 
@@ -437,6 +520,44 @@ fn build_loco(
             );
         }
         // wheels
+        for side in [-1.0f32, 1.0] {
+            // outside cylinder, slide bars and the coupling rod along the drivers
+            cyl(
+                p,
+                meshes,
+                &m.black,
+                Vec3::new(side * 1.02, 0.97, 4.05),
+                0.34,
+                0.62,
+                Vec3::Z,
+            );
+            part(
+                p,
+                meshes,
+                &m.steel,
+                Vec3::new(side * 1.02, 0.97, 0.0),
+                Vec3::new(0.045, 0.07, 3.2),
+                Quat::IDENTITY,
+            );
+            part(
+                p,
+                meshes,
+                &m.steel,
+                Vec3::new(side * 0.94, 1.18, -0.95),
+                Vec3::new(0.06, 0.09, 2.35),
+                Quat::IDENTITY,
+            );
+            for z in [3.6, 2.8] {
+                part(
+                    p,
+                    meshes,
+                    &m.black,
+                    Vec3::new(side * 1.02, 0.97, z),
+                    Vec3::new(0.18, 0.035, 0.5),
+                    Quat::IDENTITY,
+                );
+            }
+        }
         let base = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
         for side in [-1.0f32, 1.0] {
             for z in [1.25, -0.95, -3.15] {
@@ -445,6 +566,25 @@ fn build_loco(
             for z in [4.92, 2.88] {
                 wheel(p, meshes, m, Vec3::new(side * 0.78, 0.48, z), 0.48, base);
             }
+        }
+        // front number plate and boiler-side nameplate
+        decal(
+            p,
+            meshes,
+            &m.plate,
+            Vec3::new(0.0, 2.05, 6.52),
+            Quat::IDENTITY,
+            Vec2::new(0.72, 0.31),
+        );
+        for side in [-1.0f32, 1.0] {
+            decal(
+                p,
+                meshes,
+                &m.plate,
+                Vec3::new(side * 1.16, 2.05, 0.0),
+                Quat::from_rotation_y(side * std::f32::consts::FRAC_PI_2),
+                Vec2::new(0.72, 0.31),
+            );
         }
     });
     root
@@ -517,6 +657,16 @@ fn build_tender(
             for z in [-2.2, 0.0, 2.2] {
                 wheel(p, meshes, m, Vec3::new(side * 0.76, 0.62, z), 0.62, base);
             }
+        }
+        for side in [-1.0f32, 1.0] {
+            decal(
+                p,
+                meshes,
+                &m.crest,
+                Vec3::new(side * 1.365, 1.95, 0.0),
+                Quat::from_rotation_y(side * std::f32::consts::FRAC_PI_2),
+                Vec2::new(0.9, 0.9),
+            );
         }
     });
     root
@@ -616,6 +766,18 @@ fn build_coach(
                 Vec3::new(side * 1.38, 2.0, -8.56),
                 Vec3::new(0.05, 1.7, 0.78),
                 Quat::IDENTITY,
+            );
+        }
+        // exact gilded name on both letterboards
+        let name = &m.names[(index - 2).min(4)];
+        for side in [-1.0f32, 1.0] {
+            decal(
+                p,
+                meshes,
+                name,
+                Vec3::new(side * 1.425, 3.02, 0.0),
+                Quat::from_rotation_y(side * std::f32::consts::FRAC_PI_2),
+                Vec2::new(2.5, 0.32),
             );
         }
         // end walls
@@ -726,6 +888,35 @@ fn build_coach(
         }
     });
     root
+}
+
+pub fn spawn_gltf(
+    commands: &mut Commands,
+    asset_server: &AssetServer,
+    train: &Train,
+) -> Vec<Entity> {
+    train
+        .vehicles
+        .iter()
+        .map(|v| {
+            let root = commands
+                .spawn((
+                    Transform::default(),
+                    Visibility::default(),
+                    VehicleRoot { index: v.index },
+                ))
+                .id();
+            let name = match v.kind {
+                VehicleKind::Loco => format!("models/train-loco-{}.glb#Scene0", v.index),
+                VehicleKind::Tender => format!("models/train-tender-{}.glb#Scene0", v.index),
+                VehicleKind::Coach => format!("models/train-coach-{}.glb#Scene0", v.index),
+            };
+            commands.entity(root).with_children(|p| {
+                p.spawn(WorldAssetRoot(asset_server.load(name)));
+            });
+            root
+        })
+        .collect()
 }
 
 pub fn spawn_train(

@@ -2,16 +2,25 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use bevy::camera::{Exposure, Hdr};
+use bevy::anti_alias::smaa::Smaa;
+use bevy::app::ScheduleRunnerPlugin;
+use bevy::asset::{AssetPlugin, RenderAssetUsages};
+use bevy::camera::{Exposure, Hdr, RenderTarget};
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::image::{CompressedImageFormats, Image, ImageSampler, ImageType};
 use bevy::input::mouse::MouseMotion;
-use bevy::light::NotShadowCaster;
+use bevy::light::{DirectionalLightShadowMap, NotShadowCaster};
+use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
+use bevy::render::render_resource::TextureFormat;
 use bevy::render::view::DebandDither;
 use bevy::render::view::screenshot::Screenshot;
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
+use bevy::window::{ExitCondition, WindowResolution};
+use bevy::winit::{UpdateMode, WinitPlugin, WinitSettings};
 
 use crate::chunk::{self, ChunkData};
 use crate::config::{CHUNK_LEN, CRUISE, MAX_SPEED, ORIGIN_STEP, SEED, START_Z};
@@ -62,9 +71,11 @@ impl Default for Ride {
     }
 }
 
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub struct WorldMaterials {
     pub opaque: Handle<StandardMaterial>,
+    pub leaves: Handle<StandardMaterial>,
+    pub grass: Handle<StandardMaterial>,
     pub water: Handle<StandardMaterial>,
 }
 
@@ -95,58 +106,111 @@ pub struct DirectorClock {
 }
 
 pub fn run() {
-    App::new()
-        .insert_resource(ClearColor(Color::srgb(0.04, 0.03, 0.03)))
+    let capture = std::env::var_os("GOLDEN_LINE_SHOT").is_some()
+        && std::env::var_os("GOLDEN_LINE_WINDOW").is_none();
+    // Assets stay relative to the executable: a dev/release binary under
+    // `target/<profile>/` reaches the repository's `assets/` with `../../assets`.
+    // An installed binary falls back to the conventional `assets/` beside it.
+    let asset_root = if std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("../../assets").is_dir()))
+        .unwrap_or(false)
+    {
+        "../../assets".to_string()
+    } else {
+        "assets".to_string()
+    };
+    let mut app = App::new();
+    app.insert_resource(ClearColor(Color::srgb(0.04, 0.03, 0.03)))
+        .insert_resource(DirectionalLightShadowMap { size: 4096 })
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.55, 0.62, 0.75),
             brightness: 120.0,
             ..default()
         })
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                name: Some("golden-line".into()),
-                title: "The Golden Line".into(),
-                focused: false,
-                ..default()
-            }),
-            ..default()
-        }))
-        .add_systems(
-            Startup,
-            (
-                setup,
-                crate::hud::setup_hud,
-                crate::effects::setup,
-                crate::audio::setup,
-                setup_capture,
-            )
-                .chain(),
+        .insert_resource(if capture {
+            WinitSettings {
+                focused_mode: UpdateMode::Continuous,
+                unfocused_mode: UpdateMode::Continuous,
+            }
+        } else {
+            WinitSettings::game()
+        });
+    if capture {
+        app.add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                })
+                .set(AssetPlugin {
+                    file_path: asset_root.clone(),
+                    ..default()
+                })
+                .disable::<WinitPlugin>(),
         )
-        .add_systems(
-            Update,
-            (
-                simulate,
-                update_train_transforms,
-                train::update_wheels,
-                update_chunk_anchors,
-                stream_chunks,
-                poll_chunks,
-                update_sky,
-                crate::effects::update,
-                crate::audio::handle,
-                crate::hud::update_hud,
-                debug_capture,
-            )
-                .chain(),
+        .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::from_millis(16)));
+    } else {
+        app.add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        name: Some("golden-line".into()),
+                        title: "The Golden Line".into(),
+                        resolution: WindowResolution::new(1600, 900),
+                        focused: false,
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(AssetPlugin {
+                    file_path: asset_root.clone(),
+                    ..default()
+                }),
+        );
+    }
+    app.add_systems(
+        Startup,
+        (
+            setup,
+            crate::hud::setup_hud,
+            crate::effects::setup,
+            crate::audio::setup,
+            setup_capture,
         )
-        .run();
+            .chain(),
+    )
+    .add_systems(
+        Update,
+        (
+            simulate,
+            update_train_transforms,
+            train::update_wheels,
+            update_chunk_anchors,
+            stream_chunks,
+            poll_chunks,
+            update_sky,
+            crate::effects::update,
+            crate::audio::handle,
+            crate::hud::update_hud,
+            hide_train_proxies,
+            debug_capture,
+        )
+            .chain(),
+    )
+    .run();
 }
 
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    asset_server: Res<AssetServer>,
+    settings: Res<WinitSettings>,
 ) {
+    info!("winit settings: {settings:?}");
     let world = World::new(SEED);
     let s_start = world.track.s_of_z_at(START_Z);
     let origin_z = (world.track.z_of_s_at(s_start) / ORIGIN_STEP).round() * ORIGIN_STEP;
@@ -193,12 +257,73 @@ fn setup(
         rng: Rng::new(0x60_1d_e1),
     });
 
+    // Exact upstream noise, grayscale, gives the ground a fine grain between
+    // the vertex-coloured field patches.
+    let noise_png = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/textures/noise.png"
+    ));
+    let mut noise_image = Image::from_buffer(
+        noise_png,
+        ImageType::Extension("png"),
+        CompressedImageFormats::NONE,
+        true,
+        ImageSampler::linear(),
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .expect("noise texture");
+    if let Some(data) = noise_image.data.as_mut() {
+        for pixel in data.chunks_mut(4) {
+            pixel[1] = pixel[0];
+            pixel[2] = pixel[0];
+        }
+    }
+    let noise_texture = images.add(noise_image);
+
     // Static world material: one vertex-coloured material for ground, track,
     // trees and buildings, so a chunk is a single draw call.
     let opaque = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
+        base_color: Color::linear_rgb(1.8, 1.8, 1.8),
+        base_color_texture: Some(noise_texture),
         perceptual_roughness: 0.92,
         metallic: 0.0,
+        cull_mode: None,
+        ..default()
+    });
+    let leaves = materials.add(StandardMaterial {
+        base_color_texture: Some(asset_server.load("textures/foliage-atlas.png")),
+        alpha_mode: AlphaMode::Mask(0.45),
+        perceptual_roughness: 0.9,
+        cull_mode: None,
+        ..default()
+    });
+    // The upstream grass atlas stores R = luminance, G = head mask, B = flower
+    // centre. Keep the exact sheet in the asset library; here it is decoded to
+    // a neutral luminance sheet and tinted by each field's vertex colour.
+    let grass_png = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/textures/grass-atlas.png"
+    ));
+    let mut grass_image = Image::from_buffer(
+        grass_png,
+        ImageType::Extension("png"),
+        CompressedImageFormats::NONE,
+        true,
+        ImageSampler::linear(),
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .expect("grass atlas");
+    if let Some(data) = grass_image.data.as_mut() {
+        for pixel in data.chunks_mut(4) {
+            pixel[1] = pixel[0];
+            pixel[2] = pixel[0];
+        }
+    }
+    let grass_texture = images.add(grass_image);
+    let grass = materials.add(StandardMaterial {
+        base_color_texture: Some(grass_texture),
+        alpha_mode: AlphaMode::Mask(0.35),
+        perceptual_roughness: 0.95,
         cull_mode: None,
         ..default()
     });
@@ -209,51 +334,78 @@ fn setup(
         cull_mode: None,
         ..default()
     });
-    commands.insert_resource(WorldMaterials {
+    let world_materials = WorldMaterials {
         opaque: opaque.clone(),
+        leaves: leaves.clone(),
+        grass: grass.clone(),
         water: water.clone(),
-    });
+    };
+    commands.insert_resource(world_materials.clone());
 
     // The train.
     let train_meshes = train::setup_meshes(meshes.as_mut());
-    let train_materials = train::setup_materials(materials.as_mut());
+    let train_materials = train::setup_materials(materials.as_mut(), &asset_server);
     let mut train = Train::new();
     train.update(&world.track, s_start, 0.0, CRUISE);
-    let roots = train::spawn_train(&mut commands, &train_meshes, &train_materials, &train);
+    let roots = if std::env::var_os("GOLDEN_LINE_PRIMITIVE_TRAIN").is_some() {
+        train::spawn_train(&mut commands, &train_meshes, &train_materials, &train)
+    } else {
+        train::spawn_gltf(&mut commands, &asset_server, &train)
+    };
     train.roots = roots;
     commands.insert_resource(train);
     commands.insert_resource(train_meshes);
     commands.insert_resource(train_materials.clone());
 
-    // Camera.
-    let camera = commands
-        .spawn((
-            Camera3d::default(),
-            Hdr,
-            Projection::Perspective(PerspectiveProjection {
-                fov: 33.0f32.to_radians(),
-                near: 0.4,
-                far: 16_000.0,
-                ..default()
-            }),
-            Transform::from_translation(Vec3::new(0.0, 6.0, -20.0)),
-            Tonemapping::AcesFitted,
-            DebandDither::Enabled,
-            Msaa::Sample4,
-            Exposure { ev100: 9.7 },
-            DistanceFog {
-                color: Color::linear_rgb(0.82, 0.66, 0.52),
-                falloff: FogFalloff::Exponential { density: 0.0002 },
-                directional_light_color: Color::linear_rgb(0.8, 0.55, 0.35),
-                directional_light_exponent: 8.0,
-            },
-            Bloom {
-                intensity: 0.10,
-                ..Bloom::NATURAL
-            },
-            CameraRig,
-        ))
-        .id();
+    // Camera. A capture run renders to an offscreen image and never opens a window.
+    let capture_target = (std::env::var_os("GOLDEN_LINE_SHOT").is_some()
+        && std::env::var_os("GOLDEN_LINE_WINDOW").is_none())
+    .then(|| {
+        let mut image = Image::new_target_texture(1600, 900, TextureFormat::Rgba8UnormSrgb, None);
+        image.asset_usage = RenderAssetUsages::RENDER_WORLD;
+        images.add(image)
+    });
+    let mut camera_entity = commands.spawn((
+        Camera3d::default(),
+        Hdr,
+        Projection::Perspective(PerspectiveProjection {
+            fov: 33.0f32.to_radians(),
+            near: 0.4,
+            far: 16_000.0,
+            ..default()
+        }),
+        Transform::from_translation(Vec3::new(0.0, 6.0, -20.0)),
+        Tonemapping::AcesFitted,
+        DebandDither::Enabled,
+        ContactShadows {
+            length: 2.0,
+            thickness: 0.4,
+            ..default()
+        },
+        ScreenSpaceAmbientOcclusion::default(),
+        Smaa::default(),
+        Msaa::Off,
+        Exposure { ev100: 10.0 },
+        DistanceFog {
+            color: Color::linear_rgb(0.82, 0.66, 0.52),
+            falloff: FogFalloff::Exponential { density: 0.0002 },
+            directional_light_color: Color::linear_rgb(0.8, 0.55, 0.35),
+            directional_light_exponent: 8.0,
+        },
+        Bloom {
+            intensity: 0.05,
+            ..Bloom::NATURAL
+        },
+        CameraRig,
+    ));
+    if let Some(target) = &capture_target {
+        camera_entity.insert(RenderTarget::Image(target.clone().into()));
+    }
+    let camera = camera_entity.id();
+    if let Some(target) = capture_target {
+        commands.insert_resource(CaptureCamera(camera));
+        commands.insert_resource(CaptureTarget(target));
+    }
     let _ = camera;
 
     // Sky dome and the one sun.
@@ -271,6 +423,22 @@ fn setup(
         Transform::default(),
         sky::SkyDome,
     ));
+    let cloud_texture = images.add(sky::build_cloud_texture());
+    let cloud_material = materials.add(StandardMaterial {
+        base_color_texture: Some(cloud_texture),
+        base_color: Color::linear_rgb(1.2, 1.0, 0.82),
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        cull_mode: None,
+        fog_enabled: false,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(meshes.add(sky::build_cloud_mesh())),
+        MeshMaterial3d(cloud_material.clone()),
+        Transform::default(),
+        sky::CloudDome,
+    ));
     sky::spawn_sun(&mut commands);
     sky::spawn_fill(&mut commands);
     commands.insert_resource(SkyHandles {
@@ -280,6 +448,7 @@ fn setup(
         water: water.clone(),
         lamp: train_materials.lamp.clone(),
         window: train_materials.window.clone(),
+        cloud: cloud_material.clone(),
     });
     commands.insert_resource(SkyState {
         last_t: -1.0,
@@ -295,8 +464,7 @@ fn setup(
         let entity = spawn_chunk(
             &mut commands,
             meshes.as_mut(),
-            &opaque,
-            &water,
+            &world_materials,
             data,
             origin_z,
         );
@@ -308,23 +476,39 @@ fn setup(
 fn spawn_chunk(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
-    opaque: &Handle<StandardMaterial>,
-    water: &Handle<StandardMaterial>,
+    materials: &WorldMaterials,
     data: ChunkData,
     origin_z: f32,
 ) -> Entity {
     let entity = commands
         .spawn((
             Mesh3d(meshes.add(data.opaque)),
-            MeshMaterial3d(opaque.clone()),
+            MeshMaterial3d(materials.opaque.clone()),
             Transform::from_xyz(0.0, 0.0, data.z0 - origin_z),
             ChunkAnchor { z0: data.z0 },
         ))
         .id();
+    if let Some(leaves) = data.leaves {
+        commands.spawn((
+            Mesh3d(meshes.add(leaves)),
+            MeshMaterial3d(materials.leaves.clone()),
+            Transform::from_xyz(0.0, 0.0, data.z0 - origin_z),
+            ChunkAnchor { z0: data.z0 },
+        ));
+    }
+    if let Some(grass) = data.grass {
+        commands.spawn((
+            Mesh3d(meshes.add(grass)),
+            MeshMaterial3d(materials.grass.clone()),
+            Transform::from_xyz(0.0, 0.0, data.z0 - origin_z),
+            ChunkAnchor { z0: data.z0 },
+            NotShadowCaster,
+        ));
+    }
     if let Some(water_mesh) = data.water {
         commands.spawn((
             Mesh3d(meshes.add(water_mesh)),
-            MeshMaterial3d(water.clone()),
+            MeshMaterial3d(materials.water.clone()),
             Transform::from_xyz(0.0, 0.0, data.z0 - origin_z),
             ChunkAnchor { z0: data.z0 },
             NotShadowCaster,
@@ -541,14 +725,8 @@ fn poll_chunks(
     for (entity, mut task) in &mut tasks {
         if let Some(data) = check_ready(&mut task.task) {
             let index = task.index;
-            let chunk_entity = spawn_chunk(
-                &mut commands,
-                meshes.as_mut(),
-                &materials.opaque,
-                &materials.water,
-                data,
-                origin.0,
-            );
+            let chunk_entity =
+                spawn_chunk(&mut commands, meshes.as_mut(), &materials, data, origin.0);
             chunks.loaded.insert(index, chunk_entity);
             chunks.pending.remove(&index);
             commands.entity(entity).despawn();
@@ -591,7 +769,7 @@ fn update_sky(
     if let Ok((mut light, mut transform)) = sun.single_mut() {
         *transform = Transform::from_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, -light_dir));
         light.color = Color::linear_rgb(p.sun_color[0], p.sun_color[1], p.sun_color[2]);
-        light.illuminance = p.sun_intensity * 2800.0;
+        light.illuminance = p.sun_intensity * 3200.0;
         light.shadow_depth_bias = 0.03;
         light.shadow_normal_bias = 1.5;
         light.shadow_maps_enabled = p.sun_elevation > -2.0;
@@ -604,7 +782,7 @@ fn update_sky(
             p.sun_color[1] * 0.55 + p.hemi_ground[1] * 0.45,
             p.sun_color[2] * 0.55 + p.hemi_ground[2] * 0.45,
         );
-        light.illuminance = p.sun_intensity * 800.0;
+        light.illuminance = p.sun_intensity * 700.0;
         light.shadow_maps_enabled = false;
     }
     if let Ok(mut transform) = dome.single_mut()
@@ -617,7 +795,7 @@ fn update_sky(
         p.hemi_sky[1] * 0.55 + p.hemi_ground[1] * 0.45,
         p.hemi_sky[2] * 0.55 + p.hemi_ground[2] * 0.45,
     );
-    ambient.brightness = 2300.0 * p.hemi_intensity;
+    ambient.brightness = 2200.0 * p.hemi_intensity;
     if let Ok(mut fog) = fog.single_mut() {
         let forward = camera
             .single()
@@ -637,6 +815,15 @@ fn update_sky(
         water.base_color = Color::linear_rgb(sky[0] * 0.28, sky[1] * 0.34, sky[2] * 0.4);
         water.emissive = LinearRgba::rgb(sky[0] * 0.10, sky[1] * 0.13, sky[2] * 0.18);
     }
+    if let Some(mut cloud) = materials.get_mut(&refs.cloud) {
+        let lit = p.cloud_lit;
+        let shade = p.cloud_shade;
+        cloud.base_color = Color::linear_rgb(
+            (lit[0] * 0.82 + shade[0] * 0.18).min(1.4),
+            (lit[1] * 0.82 + shade[1] * 0.18).min(1.4),
+            (lit[2] * 0.82 + shade[2] * 0.18).min(1.4),
+        );
+    }
     if let Some(mut lamp) = materials.get_mut(&refs.lamp) {
         lamp.emissive = LinearRgba::rgb(1.0, 0.62, 0.24) * (0.1 + p.lamps * 34.0);
     }
@@ -646,16 +833,34 @@ fn update_sky(
 }
 
 #[derive(Resource)]
+pub struct CaptureCamera(pub Entity);
+
+#[derive(Resource)]
+pub struct CaptureTarget(pub Handle<Image>);
+
+#[derive(Resource)]
 struct CapturePlan {
     path: Option<String>,
+    target: Option<Handle<Image>>,
     timer: f32,
     taken: bool,
     exiting: bool,
 }
 
-fn setup_capture(mut commands: Commands) {
+fn hide_train_proxies(mut commands: Commands, names: Query<(Entity, &Name), Added<Name>>) {
+    for (entity, name) in &names {
+        if name.as_str().contains("shadow") {
+            commands.entity(entity).insert(Visibility::Hidden);
+        }
+    }
+}
+
+fn setup_capture(mut commands: Commands, target: Option<Res<CaptureTarget>>) {
+    let path = std::env::var("GOLDEN_LINE_SHOT").ok();
+    info!("capture path: {path:?}");
     commands.insert_resource(CapturePlan {
-        path: std::env::var("GOLDEN_LINE_SHOT").ok(),
+        path,
+        target: target.map(|target| target.0.clone()),
         timer: 0.0,
         taken: false,
         exiting: false,
@@ -672,11 +877,16 @@ fn debug_capture(
         return;
     };
     plan.timer += time.delta_secs();
-    if !plan.taken && plan.timer > 9.0 {
+    if !plan.taken && plan.timer > 15.0 {
+        info!("taking screenshot after {:.1}s", plan.timer);
         plan.taken = true;
         plan.timer = 0.0;
+        let screenshot = match &plan.target {
+            Some(target) => Screenshot::image(target.clone()),
+            None => Screenshot::primary_window(),
+        };
         commands
-            .spawn(Screenshot::primary_window())
+            .spawn(screenshot)
             .observe(bevy::render::view::screenshot::save_to_disk(path));
     }
     if plan.taken && !plan.exiting && plan.timer > 4.0 {
