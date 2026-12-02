@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+bevy = { version = "0.20.1", features = ["wav"] }
 
 [lints]
 workspace = true

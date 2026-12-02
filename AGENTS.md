@@ -1,8 +1,13 @@
 # AGENTS.md — golden-line
 
-<One paragraph: what this program is, what it is for, and what it is not.>
+A native Rust/Bevy rewrite of the upstream Three.js ride `starknightt/golden-line`:
+an endless procedural steam-train journey with five cinematic cameras, a
+director mode, time of day, HUD and synthesised ambient sound. It is a
+structural port with simplified vegetation, water, steam and audio; it is not a
+pixel-identical reproduction.
 
-**Stack:** <languages, runtimes, key crates/libraries.>
+**Stack:** Rust 2024, Bevy 0.20 (`wav` feature only), a single binary crate and
+no runtime assets.
 
 **Read first:** [README](README.md) for build, configuration and run, and
 the [documentation](doc/README.md).

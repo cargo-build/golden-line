@@ -1,0 +1,437 @@
+//! The cinematic rigs and the driver's view, a compact port of
+//! `src/camera/shots.js`. Positions are true world coordinates; the camera
+//! system applies the floating origin.
+
+use bevy::prelude::*;
+
+use crate::app::Ride;
+use crate::config::TUNNEL_CROWN;
+use crate::consist::{TRAIN_LENGTH, Train};
+use crate::core::{clamp, lerp, smootherstep, smoothstep};
+use crate::layout::SegmentType;
+use crate::world::World;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraMode {
+    Drone,
+    Trackside,
+    Bridge,
+    Interior,
+    Tunnel,
+    Cab,
+}
+
+impl CameraMode {}
+
+pub struct ShotPose {
+    pub position: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub fov: f32,
+    pub interior: bool,
+}
+
+#[derive(Default)]
+struct TracksideSpot {
+    s: f32,
+    side: f32,
+    lateral: f32,
+    height: f32,
+}
+
+#[derive(Default)]
+struct BridgeView {
+    position: Vec3,
+    target: Vec3,
+    fov: f32,
+}
+
+#[derive(Resource, Default)]
+pub struct ShotState {
+    trackside: Option<TracksideSpot>,
+    bridge: Option<BridgeView>,
+    tunnel_exit: Option<f32>,
+    drone_t: f32,
+}
+
+fn line_state_tunnel(world: &World, z: f32) -> bool {
+    world.terrain.line_state_at(z).tunnel
+}
+
+fn in_tunnel_between(world: &World, s0: f32, s1: f32, step: f32) -> bool {
+    let mut s = s0;
+    while s <= s1 {
+        if line_state_tunnel(world, world.track.z_of_s_at(s)) {
+            return true;
+        }
+        s += step;
+    }
+    false
+}
+
+fn viaduct_near(world: &World, z: f32) -> Option<(usize, f32, f32)> {
+    for feature in world.terrain.near(z) {
+        if feature.segment.kind != SegmentType::Viaduct {
+            continue;
+        }
+        let (a, b) = world.terrain.bridge_span(&feature);
+        if z > a - 700.0 && z < b + 700.0 {
+            return Some((feature.segment.index, a, b));
+        }
+    }
+    None
+}
+
+fn next_viaduct(world: &World, z: f32) -> Option<(usize, f32, f32)> {
+    if let Some(hit) = viaduct_near(world, z) {
+        return Some(hit);
+    }
+    let seg = world.layout.next_of_type(SegmentType::Viaduct, z);
+    let feature = world.terrain.feature(&seg);
+    let (a, b) = world.terrain.bridge_span(&feature);
+    Some((seg.index, a, b))
+}
+
+fn tunnel_exit_ahead(world: &World, z: f32) -> Option<f32> {
+    for feature in world.terrain.near(z) {
+        if feature.segment.kind != SegmentType::Tunnel {
+            continue;
+        }
+        let (a, b) = world.terrain.tunnel_span(&feature);
+        if z > a - 200.0 && z < b + 100.0 {
+            return Some(world.track.s_of_z_at(b));
+        }
+    }
+    let seg = world.layout.next_of_type(SegmentType::Tunnel, z - 200.0);
+    let feature = world.terrain.feature(&seg);
+    let (_, b) = world.terrain.tunnel_span(&feature);
+    Some(world.track.s_of_z_at(b))
+}
+
+fn trackside_spot(world: &World, s: f32) -> TracksideSpot {
+    let z = world.track.z_of_s_at(s);
+    let f = world.track.frame_at(s);
+    let (side, lateral, ground) = {
+        let x = f.x - f.sx * 4.2;
+        let zz = f.z - f.sz * 4.2;
+        (-1.0f32, 4.2f32, world.terrain.height(x, zz, false))
+    };
+    let _ = z;
+    TracksideSpot {
+        s,
+        side,
+        lateral,
+        height: clamp(ground - f.y + 0.6, -0.2, 1.0),
+    }
+}
+
+pub fn prepare(mode: CameraMode, world: &World, ride: &mut Ride, state: &mut ShotState) {
+    match mode {
+        CameraMode::Trackside => {
+            let lead = ride.speed.max(9.0) * 3.0 + 8.0;
+            let mut spot = trackside_spot(world, ride.s_front + lead);
+            if in_tunnel_between(world, spot.s - 26.0, spot.s + 26.0, 13.0) {
+                spot = trackside_spot(world, ride.s_front + lead + 80.0);
+            }
+            state.trackside = Some(spot);
+        }
+        CameraMode::Bridge => {
+            let z = world.track.z_of_s_at(ride.s_front);
+            if let Some((_, a, b)) = next_viaduct(world, z) {
+                let s0 = world.track.s_of_z_at(a);
+                let s1 = world.track.s_of_z_at(b);
+                if !(ride.s_front > s0 + 45.0 && ride.s_front < s1 + 35.0) {
+                    ride.s_front = s0 + 120.0;
+                }
+                let mid = (a + b) / 2.0;
+                let deck = world.track.y_at(mid);
+                let target = Vec3::new(world.track.x_at(mid), deck - 8.0, mid);
+                let x = world.track.x_at(mid) - 330.0;
+                let zc = mid - 150.0;
+                let ground = world.terrain.height(x, zc, false);
+                let position = Vec3::new(x, (ground + 14.0).max(target.y + 42.0), zc);
+                let dist = position.distance(target);
+                let hfov = 2.0 * ((b - a) * 0.68 / dist.max(1.0)).atan();
+                let fov = clamp(
+                    (2.0 * (hfov / 2.0).tan() / (16.0 / 9.0))
+                        .atan()
+                        .to_degrees(),
+                    25.0,
+                    44.0,
+                );
+                state.bridge = Some(BridgeView {
+                    position,
+                    target,
+                    fov,
+                });
+            }
+        }
+        CameraMode::Tunnel => {
+            let z = world.track.z_of_s_at(ride.s_front);
+            if let Some(exit_s) = tunnel_exit_ahead(world, z) {
+                let lead = clamp(ride.speed, 10.0, 30.0) * 2.0;
+                if exit_s - ride.s_front > lead * 2.0 || exit_s - ride.s_front < -10.0 {
+                    ride.s_front = exit_s - lead;
+                }
+                state.tunnel_exit = Some(exit_s);
+            }
+        }
+        CameraMode::Drone | CameraMode::Interior | CameraMode::Cab => {}
+    }
+}
+
+pub fn persistent(world: &World, ride: &Ride, state: &mut ShotState) -> bool {
+    match ride.mode {
+        CameraMode::Tunnel => {
+            let z = world.track.z_of_s_at(ride.s_front);
+            if let Some(exit_s) = tunnel_exit_ahead(world, z) {
+                state.tunnel_exit = Some(exit_s);
+                true
+            } else {
+                false
+            }
+        }
+        CameraMode::Bridge => {
+            let z = world.track.z_of_s_at(ride.s_front);
+            next_viaduct(world, z).is_some()
+        }
+        _ => true,
+    }
+}
+
+fn keyed(keys: &[(f32, [f32; 7])], x: f32) -> [f32; 7] {
+    let last = keys.len() - 1;
+    let t = clamp(x, keys[0].0, keys[last].0);
+    let mut i = 0;
+    while i < last - 1 && t > keys[i + 1].0 {
+        i += 1;
+    }
+    let p1 = keys[i];
+    let p2 = keys[i + 1];
+    let span = p2.0 - p1.0;
+    let u = if span == 0.0 { 0.0 } else { (t - p1.0) / span };
+    let u = smootherstep(0.0, 1.0, u);
+    let mut out = [0.0f32; 7];
+    for c in 0..7 {
+        out[c] = lerp(p1.1[c], p2.1[c], u);
+    }
+    out
+}
+
+const EXIT_KEYS: [(f32, [f32; 7]); 11] = [
+    (-100.0, [45.5, 2.6, 2.05, 0.0, -0.1, 3.5, 23.5]),
+    (-40.0, [43.5, 2.65, 1.95, 0.0, -0.1, 3.45, 23.5]),
+    (-12.0, [41.0, 2.85, 1.8, 0.0, -0.05, 3.4, 23.0]),
+    (4.0, [40.0, 3.2, 1.7, 2.5, 0.1, 3.3, 23.0]),
+    (18.0, [41.5, 3.9, 1.8, 10.0, 0.15, 3.2, 25.0]),
+    (30.0, [47.0, 4.5, 2.05, 21.5, 0.2, 3.1, 26.5]),
+    (46.0, [60.0, 5.3, 2.25, 37.5, 0.3, 3.05, 29.0]),
+    (66.0, [78.0, 6.8, 2.5, 58.0, 0.35, 3.0, 32.0]),
+    (96.0, [106.5, 9.2, 2.85, 89.0, 0.2, 2.95, 35.0]),
+    (140.0, [149.5, 11.5, 3.3, 134.0, 0.0, 2.95, 38.0]),
+    (190.0, [199.5, 11.5, 3.3, 184.0, 0.0, 2.95, 38.0]),
+];
+
+pub fn pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState, dt: f32) -> ShotPose {
+    state.drone_t += dt;
+    match ride.mode {
+        CameraMode::Drone => drone_pose(world, train, ride, state),
+        CameraMode::Trackside => trackside_pose(world, train, ride, state),
+        CameraMode::Bridge => bridge_pose(train, ride, state),
+        CameraMode::Interior => interior_pose(train, ride),
+        CameraMode::Tunnel => tunnel_pose(world, train, ride, state),
+        CameraMode::Cab => cab_pose(train),
+    }
+}
+
+fn drone_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState) -> ShotPose {
+    let opening_end = world.track.s_of_z_at(2110.0) + 200.0;
+    if ride.s_front < opening_end && ride.s_front > world.track.s_of_z_at(1500.0) {
+        let u = 0.5 - 0.5 * (std::f32::consts::PI * (state.drone_t / 11.0).min(1.0)).cos();
+        let drift = (state.drone_t - 11.0).max(0.0);
+        let a = lerp(0.0, -2.0, u) + 10.0 * (drift * 0.07).sin();
+        let l = lerp(29.0, 26.0, u) + 3.0 * (drift * 0.053).sin();
+        let h = lerp(4.8, 4.3, u) + 1.1 * (drift * 0.041).sin();
+        let back = 10.0 + a;
+        let position = train.point_along(world, ride.s_front, back, l, h);
+        let target = train.point_along(world, ride.s_front, back, 0.0, 2.5);
+        return ShotPose {
+            position,
+            target,
+            up: Vec3::Y,
+            fov: 33.0,
+            interior: false,
+        };
+    }
+    let f = world.track.frame_at(ride.s_front - 5.0);
+    let off = (37.0f32 + 3.5 * (state.drone_t * 0.19).sin() * smoothstep(0.0, 3.0, state.drone_t))
+        .to_radians();
+    let dist = 42.0 + 3.0 * (state.drone_t * 0.057).sin();
+    let flat = (f.tx * f.tx + f.tz * f.tz).sqrt().max(0.001);
+    let ahead = dist * off.sin();
+    let abeam = -dist * off.cos();
+    let mut position = Vec3::new(
+        f.x + (f.tx / flat) * ahead + f.sx * abeam,
+        f.y + 2.6 + dist * 0.25 + 1.2 * (state.drone_t * 0.043).sin(),
+        f.z + (f.tz / flat) * ahead + f.sz * abeam,
+    );
+    let floor = world.terrain.height(position.x, position.z, false) + 5.5;
+    position.y = position.y.max(floor);
+    let target = Vec3::new(f.x, f.y + 2.6, f.z);
+    ShotPose {
+        position,
+        target,
+        up: Vec3::Y,
+        fov: 34.0,
+        interior: false,
+    }
+}
+
+fn trackside_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState) -> ShotPose {
+    let lead = ride.speed.max(9.0) * 3.0 + 8.0;
+    let needs = match &state.trackside {
+        None => true,
+        Some(spot) => ride.s_front - TRAIN_LENGTH > spot.s + 55.0,
+    };
+    if needs {
+        let mut spot = trackside_spot(world, ride.s_front + lead);
+        if in_tunnel_between(world, spot.s - 26.0, spot.s + 26.0, 13.0) {
+            spot = trackside_spot(world, ride.s_front + lead + 80.0);
+        }
+        state.trackside = Some(spot);
+    }
+    let spot = state.trackside.as_ref().expect("trackside spot");
+    let gap = spot.s - ride.s_front;
+    let w = smoothstep(17.0, -9.0, gap);
+    let position = train.point_along(world, spot.s, 0.0, spot.side * spot.lateral, spot.height);
+    let engine = train.point_along(world, ride.s_front, 1.2, 0.0, 2.35);
+    let back = clamp(ride.s_front - spot.s + 8.5, 2.0, TRAIN_LENGTH - 1.5);
+    let car = train.point_along(world, ride.s_front, back, 0.0, 2.15);
+    let target = engine.lerp(car, w);
+    let abreast =
+        smoothstep(26.0, 4.0, gap) * smoothstep(TRAIN_LENGTH + 22.0, TRAIN_LENGTH - 6.0, -gap);
+    let amp = abreast * (ride.speed / 18.0).min(1.0);
+    ShotPose {
+        position: position + Vec3::new(0.0, amp * 0.02 * (ride.time * 27.0).sin(), 0.0),
+        target: target + Vec3::new(0.0, amp * 0.05 * (ride.time * 21.0).sin(), 0.0),
+        up: Vec3::Y,
+        fov: lerp(37.0, 55.0, w),
+        interior: false,
+    }
+}
+
+fn bridge_pose(train: &Train, ride: &Ride, state: &ShotState) -> ShotPose {
+    let _ = (train, ride);
+    match &state.bridge {
+        Some(view) => ShotPose {
+            position: view.position,
+            target: view.target,
+            up: Vec3::Y,
+            fov: view.fov,
+            interior: false,
+        },
+        None => ShotPose {
+            position: Vec3::new(0.0, 12.0, 0.0),
+            target: Vec3::new(0.0, 2.0, 10.0),
+            up: Vec3::Y,
+            fov: 35.0,
+            interior: false,
+        },
+    }
+}
+
+fn interior_pose(train: &Train, ride: &Ride) -> ShotPose {
+    let window = -0.0;
+    let u = smootherstep(0.0, 1.0, (ride.time / 11.0).fract());
+    let breathe = (ride.time * 0.55).sin() * 0.012;
+    let eye = Vec3::new(
+        0.6 - 0.03 * u,
+        1.28 + 1.25 + breathe,
+        window + 0.9 - 0.12 * u,
+    );
+    let aim = Vec3::new(1.08 - 0.03 * u, 2.14 + breathe, window - 0.98 + 0.16 * u);
+    let pose = train.vehicles[crate::consist::CAMERA_COACH].pose;
+    ShotPose {
+        position: pose.transform_point(eye),
+        target: pose.transform_point(aim),
+        up: pose.rotation * Vec3::Y,
+        fov: 60.0,
+        interior: true,
+    }
+}
+
+fn tunnel_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState) -> ShotPose {
+    let z = world.track.z_of_s_at(ride.s_front);
+    if state.tunnel_exit.is_none() {
+        state.tunnel_exit = tunnel_exit_ahead(world, z);
+    }
+    let Some(exit_s) = state.tunnel_exit else {
+        return drone_pose(world, train, ride, state);
+    };
+    let past = ride.s_front - exit_s;
+    let k = keyed(&EXIT_KEYS, past);
+    let mut ahead = k[0];
+    let mut side = k[1];
+    let mut high = k[2];
+    let mut aim_ahead = k[3];
+    let aim_side = k[4];
+    let aim_high = k[5];
+    let lens = k[6];
+    ahead += (EXIT_KEYS[0].0 - past).clamp(0.0, 260.0) * 0.03;
+    let run = (past - EXIT_KEYS[EXIT_KEYS.len() - 1].0).max(0.0);
+    if run > 0.0 {
+        let settle = smootherstep(30.0, 260.0, run);
+        ahead += run;
+        aim_ahead += run;
+        side = lerp(side, -5.2, settle);
+        high = lerp(high, 4.6, settle);
+    }
+    let mut position = train.point_along(world, exit_s + ahead, 0.0, side, high);
+    let target = train.point_along(world, exit_s + aim_ahead, 0.0, aim_side, aim_high);
+    if !world
+        .terrain
+        .line_state_at(world.track.z_of_s_at(exit_s + ahead))
+        .tunnel
+    {
+        let floor = world.terrain.height(position.x, position.z, false) + 0.7;
+        if position.y < floor + 1.5 {
+            position.y = floor;
+        }
+    }
+    let near = smoothstep(34.0, 9.0, ahead - past) * smoothstep(-6.0, 14.0, past);
+    ShotPose {
+        position: position + Vec3::new(0.0, near * 0.01 * (ride.time * 19.0).sin(), 0.0),
+        target: target + Vec3::new(0.0, near * 0.02 * (ride.time * 15.0).sin(), 0.0),
+        up: Vec3::Y,
+        fov: lens,
+        interior: false,
+    }
+}
+
+fn cab_pose(train: &Train) -> ShotPose {
+    let loco = train.vehicles[0].pose;
+    let eye = Vec3::new(1.74, 3.18, -4.92);
+    let aim = Vec3::new(0.9, 2.05, 6.0);
+    ShotPose {
+        position: loco.transform_point(eye),
+        target: loco.transform_point(aim),
+        up: loco.rotation * Vec3::Y,
+        fov: 58.0,
+        interior: true,
+    }
+}
+
+/// Is a point inside a tunnel bore? Used to decide when a new day may start.
+pub fn inside_tunnel(world: &World, position: Vec3) -> f32 {
+    let state = world.terrain.line_state_at(position.z);
+    if !state.tunnel {
+        return 0.0;
+    }
+    let dx = (position.x - world.track.x_at(position.z)).abs();
+    let dy = position.y - world.track.y_at(position.z);
+    if dx > 6.2 || dy > TUNNEL_CROWN + 0.5 {
+        return 0.0;
+    }
+    let (a, b) = state.span.unwrap_or((0.0, 0.0));
+    smoothstep(0.0, 34.0, (position.z - a).min(b - position.z))
+}

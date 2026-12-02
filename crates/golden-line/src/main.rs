@@ -1,5 +1,24 @@
-//! golden-line — application entry point.
+//! The Golden Line: an endless procedural steam-train ride, rewritten in Bevy.
+
+mod app;
+mod audio;
+mod chunk;
+mod config;
+mod consist;
+mod core;
+mod effects;
+mod hud;
+mod layout;
+mod mesh;
+mod shots;
+mod sky;
+mod terrain;
+mod tod;
+mod town;
+mod track;
+mod train;
+mod world;
 
 fn main() {
-    println!("golden-line");
+    app::run();
 }
