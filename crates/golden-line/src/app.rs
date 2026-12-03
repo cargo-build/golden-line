@@ -292,6 +292,22 @@ fn setup(
         }
     }
     let noise_texture = images.add(noise_image);
+    // The sky needs the three independent noise channels, not the grey ground
+    // grain, or the cumulus loses its octaves and turns into a flat wash.
+    let sky_noise_image = Image::from_buffer(
+        noise_png,
+        ImageType::Extension("png"),
+        CompressedImageFormats::NONE,
+        false,
+        ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+            address_mode_u: bevy::image::ImageAddressMode::Repeat,
+            address_mode_v: bevy::image::ImageAddressMode::Repeat,
+            ..default()
+        }),
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .expect("sky noise texture");
+    let sky_noise = images.add(sky_noise_image);
 
     // Static world material: one vertex-coloured material for ground, track,
     // trees and buildings, so a chunk is a single draw call.
@@ -345,7 +361,7 @@ fn setup(
     });
     let water = water_assets.add(sky::WaterMaterial::from_params(
         &sky_params,
-        noise_texture.clone(),
+        sky_noise.clone(),
     ));
     let world_materials = WorldMaterials {
         opaque: opaque.clone(),
@@ -470,7 +486,7 @@ fn setup(
     let sky_mesh = meshes.add(sky::build_sky_mesh());
     let sky_material = sky_assets.add(sky::SkyMaterial::from_params(
         &sky_params,
-        noise_texture.clone(),
+        sky_noise.clone(),
         0.0,
     ));
     commands.spawn((
