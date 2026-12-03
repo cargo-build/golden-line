@@ -764,15 +764,23 @@ impl Terrain {
                 }
             }
         }
-        let turn = ((2 * bi + bj) % 5 + 5) % 5;
         let swap = hash_float(bi, bj, 13);
         field.id = bi.wrapping_mul(7349).wrapping_add(bj);
-        field.kind = if swap < 0.09 {
+        let pick = hash_float(bi, bj, 17);
+        field.kind = if swap < 0.07 {
             5
-        } else if swap > 0.9 {
+        } else if pick < 0.40 {
             0
+        } else if pick < 0.56 {
+            2
+        } else if pick < 0.68 {
+            3
+        } else if pick < 0.84 {
+            4
+        } else if pick < 0.94 {
+            1
         } else {
-            [0u8, 1, 2, 3, 4][turn as usize]
+            0
         };
         field.edge = (second - best) * 44.0;
         field.tint = hash_float(bi, bj, 14);
@@ -836,13 +844,17 @@ impl Terrain {
                 smoothstep(0.1, 0.24, slope) * (0.55 + 0.45 * smoothstep(-0.25, 0.15, patch));
             f = lerp(f, wooded.max(f * 0.5), biome.viaduct);
         }
-        let hills = smoothstep(430.0, 760.0, ad)
-            * smoothstep(-0.18, 0.2, self.noise.fbm(x / 420.0, z / 420.0, 2));
-        f = f.max(hills * 0.92);
+        let hills = smoothstep(220.0, 520.0, ad)
+            * smoothstep(-0.24, 0.16, self.noise.fbm(x / 420.0, z / 420.0, 2));
+        f = f.max(hills);
+        // Valley sides and riverbanks carry woods wherever the ground is not
+        // flat enough to plough, so the country reads forested as upstream.
+        f = f.max(smoothstep(0.055, 0.15, slope) * 0.78);
+        f = f.max(smoothstep(0.02, 0.09, slope) * smoothstep(20.0, 70.0, ad) * 0.55);
         let above = h - self.track.y_at(z);
         f *= smoothstep(
-            205.0,
-            135.0,
+            330.0,
+            250.0,
             above + 45.0 * self.noise.noise2(x / 160.0, z / 160.0),
         );
         f *= smoothstep(1.25, 0.8, slope);

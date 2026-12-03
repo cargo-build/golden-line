@@ -1,20 +1,106 @@
 //! Art-directed sky dome, sun, haze and ambient light, driven by the time-of-day
 //! key track. Ported from the reference's atmosphere and lighting modules.
 
-use bevy::image::{CompressedImageFormats, Image, ImageSampler, ImageType};
+use bevy::image::Image;
 use bevy::light::CascadeShadowConfigBuilder;
 use bevy::prelude::*;
+use bevy::reflect::TypePath;
+use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::shader::ShaderRef;
 
 use crate::config::SUN_AZIMUTH;
-use crate::core::{mix3, smoothstep};
+use crate::core::mix3;
 use crate::mesh::MeshBuilder;
 use crate::tod::Params;
 
 const SKY_RADIUS: f32 = 9000.0;
 
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub struct SkyMaterial {
+    #[uniform(0)]
+    pub uniforms: SkyUniforms,
+    #[texture(1)]
+    #[sampler(2)]
+    pub noise: Handle<Image>,
+}
+
+#[derive(Clone, Debug, Default, ShaderType)]
+pub struct SkyUniforms {
+    pub sun_dir: Vec4,
+    pub sun_color: Vec4,
+    pub zenith: Vec4,
+    pub mid: Vec4,
+    pub horizon_sun: Vec4,
+    pub horizon_away: Vec4,
+    pub glow: Vec4,
+    pub fog_sun: Vec4,
+    pub fog_away: Vec4,
+    pub cloud_lit: Vec4,
+    pub cloud_shade: Vec4,
+    pub params: Vec4,
+    pub cloud_shift: Vec4,
+}
+
+impl Material for SkyMaterial {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://golden_line/sky.wesl".into()
+    }
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub struct WaterMaterial {
+    #[uniform(0)]
+    pub uniforms: WaterUniforms,
+    #[texture(1)]
+    #[sampler(2)]
+    pub noise: Handle<Image>,
+}
+
+#[derive(Clone, Debug, Default, ShaderType)]
+pub struct WaterUniforms {
+    pub zenith: Vec4,
+    pub mid: Vec4,
+    pub horizon: Vec4,
+    pub sun_dir: Vec4,
+    pub sun_color: Vec4,
+    pub params: Vec4,
+}
+
+impl Material for WaterMaterial {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://golden_line/water.wesl".into()
+    }
+}
+
+impl WaterMaterial {
+    pub fn from_params(p: &Params, noise: Handle<Image>) -> Self {
+        let mut this = Self {
+            uniforms: WaterUniforms::default(),
+            noise,
+        };
+        this.update(p, 0.0);
+        this
+    }
+
+    pub fn update(&mut self, p: &Params, elapsed: f32) {
+        let c = |v: [f32; 3]| Vec4::new(v[0], v[1], v[2], 1.0);
+        self.uniforms.zenith = c(p.sky_zenith);
+        self.uniforms.mid = c(p.sky_mid);
+        // The river sees the skyline all round, so average the two horizons.
+        self.uniforms.horizon = c([
+            (p.sky_horizon_sun[0] + p.sky_horizon_away[0]) * 0.5,
+            (p.sky_horizon_sun[1] + p.sky_horizon_away[1]) * 0.5,
+            (p.sky_horizon_sun[2] + p.sky_horizon_away[2]) * 0.5,
+        ]);
+        self.uniforms.sun_dir = sun_direction(p.sun_elevation).extend(0.0);
+        self.uniforms.sun_color = c(p.sun_color);
+        self.uniforms.params = Vec4::new(elapsed, p.sun_intensity * 0.12, 0.10, 1.0);
+    }
+}
+
 #[derive(Resource)]
 pub struct SkyHandles {
-    pub dome: Handle<Mesh>,
+    pub material: Handle<SkyMaterial>,
 }
 
 #[derive(Resource)]
@@ -27,94 +113,6 @@ pub struct SkyState {
 pub struct SkyDome;
 
 #[derive(Component)]
-pub struct CloudDome;
-
-/// The exact upstream noise sheet, remapped into a soft equirectangular cloud
-/// coverage mask. The sheet tiles, so the seam closes.
-pub fn build_cloud_texture() -> Image {
-    let png = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../assets/textures/noise.png"
-    ));
-    let source = Image::from_buffer(
-        png,
-        ImageType::Extension("png"),
-        CompressedImageFormats::NONE,
-        false,
-        ImageSampler::linear(),
-        bevy::asset::RenderAssetUsages::MAIN_WORLD,
-    )
-    .expect("noise texture");
-    let src = source.data.as_ref().expect("noise pixels");
-    let width = 1024usize;
-    let height = 512usize;
-    let mut out = vec![0u8; width * height * 4];
-    for y in 0..height {
-        let v = y as f32 / height as f32;
-        for x in 0..width {
-            let u = x as f32 / width as f32;
-            let sample = |su: f32, sv: f32| {
-                let sx = ((su * 512.0) as isize).rem_euclid(512) as usize;
-                let sy = ((sv * 512.0) as isize).rem_euclid(512) as usize;
-                src[(sy * 512 + sx) * 4] as f32 / 255.0
-            };
-            let broad = sample(u * 2.0, v * 1.0);
-            let detail = sample(u * 5.0 + 0.13, v * 2.5 + 0.37);
-            let value = broad * 0.72 + detail * 0.28;
-            let alpha = smoothstep(0.56, 0.78, value);
-            let o = (y * width + x) * 4;
-            out[o] = 255;
-            out[o + 1] = 255;
-            out[o + 2] = 255;
-            out[o + 3] = (alpha * 255.0) as u8;
-        }
-    }
-    Image::new(
-        bevy::render::render_resource::Extent3d {
-            width: width as u32,
-            height: height as u32,
-            depth_or_array_layers: 1,
-        },
-        bevy::render::render_resource::TextureDimension::D2,
-        out,
-        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
-        bevy::asset::RenderAssetUsages::RENDER_WORLD,
-    )
-}
-
-pub fn build_cloud_mesh() -> Mesh {
-    let mut mb = MeshBuilder::with_capacity(5000);
-    let rings = 20;
-    let segments = 64;
-    let radius = 8000.0;
-    for r in 0..rings {
-        let phi0 = r as f32 / rings as f32 * std::f32::consts::PI;
-        let phi1 = (r + 1) as f32 / rings as f32 * std::f32::consts::PI;
-        for s in 0..segments {
-            let t0 = s as f32 / segments as f32 * std::f32::consts::TAU;
-            let t1 = (s + 1) as f32 / segments as f32 * std::f32::consts::TAU;
-            let point = |phi: f32, theta: f32| {
-                Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin()) * radius
-            };
-            let a = point(phi0, t0);
-            let b = point(phi0, t1);
-            let c = point(phi1, t1);
-            let d = point(phi1, t0);
-            let uv = |phi: f32, theta: f32| {
-                Vec2::new(theta / std::f32::consts::TAU, phi / std::f32::consts::PI)
-            };
-            let ia = mb.vertex_uv(a, Vec3::Y, [1.0, 1.0, 1.0], uv(phi0, t0));
-            let ib = mb.vertex_uv(b, Vec3::Y, [1.0, 1.0, 1.0], uv(phi0, t1));
-            let ic = mb.vertex_uv(c, Vec3::Y, [1.0, 1.0, 1.0], uv(phi1, t1));
-            let id = mb.vertex_uv(d, Vec3::Y, [1.0, 1.0, 1.0], uv(phi1, t0));
-            mb.add_index_triangle(ia, ib, ic);
-            mb.add_index_triangle(ia, ic, id);
-        }
-    }
-    mb.build()
-}
-
-#[derive(Component)]
 pub struct SunLight;
 
 #[derive(Component)]
@@ -122,10 +120,9 @@ pub struct FillLight;
 
 #[derive(Resource)]
 pub struct SkyRefs {
-    pub water: Handle<StandardMaterial>,
+    pub water: Handle<WaterMaterial>,
     pub lamp: Handle<StandardMaterial>,
     pub window: Handle<StandardMaterial>,
-    pub cloud: Handle<StandardMaterial>,
 }
 
 pub fn sun_direction(elevation_deg: f32) -> Vec3 {
@@ -153,62 +150,10 @@ pub fn haze_color(dir: Vec3, p: &Params) -> [f32; 3] {
 }
 
 #[allow(clippy::excessive_precision)]
-pub fn sky_color(dir: Vec3, p: &Params) -> [f32; 3] {
-    let el = dir.y;
-    let up = el.max(0.0);
-    let flat = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
-    let sun_flat = Vec3::new(SUN_AZIMUTH.sin(), 0.0, SUN_AZIMUTH.cos());
-    let side = (flat.dot(sun_flat) * 0.5 + 0.5).max(0.0).powf(3.2);
-    let horizon = mix3(p.sky_horizon_away, p.sky_horizon_sun, side);
-    let mut col = mix3(horizon, p.sky_mid, smoothstep(0.0, 0.24, up));
-    col = mix3(col, p.sky_zenith, smoothstep(0.03, 0.52, up));
-
-    let sun = sun_direction(p.sun_elevation);
-    let mu = dir.dot(sun).max(0.0);
-    let glare = mu.powf(7.0) * 0.13 + mu.powf(34.0) * 0.34 + mu.powf(260.0) * 1.0;
-    for c in 0..3 {
-        col[c] += p.sky_glow[c] * glare * p.glow;
-        col[c] += p.sky_glow[c] * (-17.0 * up).exp() * side * 0.14 * p.glow;
-    }
-
-    // Meet the haze exactly at the horizon, so land dissolves into sky.
-    col = mix3(haze_color(dir, p), col, smoothstep(0.0, 0.22, up));
-    if el < 0.0 {
-        col = haze_color(dir, p);
-    }
-
-    // Sun disc: a white-hot core melting into a wide halo.
-    let ang = (dir - sun).length();
-    let sun_visible = ((p.sun_elevation + 1.0) / 2.0).clamp(0.0, 1.0);
-    let core = (-(ang * ang) / (0.0082 * 0.0082)).exp() * 11.0;
-    let halo = (-ang / 0.019).exp() * 1.5 + (-ang / 0.075).exp() * 0.26;
-    let tint = mix3(p.sun_color, [1.0, 0.93, 0.82], (-ang * 70.0).exp() * 0.55);
-    let disc = (core + halo) * sun_visible * smoothstep(-0.004, 0.006, el);
-    for c in 0..3 {
-        col[c] += tint[c] * disc;
-    }
-
-    // A handful of stars once the sky is deep enough; cheap, deterministic.
-    if p.stars > 0.05 && up > 0.06 {
-        let cell = (dir * 380.0).floor();
-        let h = ((cell.x * 12.9898 + cell.y * 78.233 + cell.z * 37.719).sin() * 43758.5453)
-            .fract()
-            .abs();
-        if h > 0.9965 {
-            let twinkle = 0.75;
-            let star = h * twinkle * p.stars * smoothstep(0.06, 0.35, up) * 1.6;
-            col[0] += 0.75 * star;
-            col[1] += 0.82 * star;
-            col[2] += 1.0 * star;
-        }
-    }
-    col
-}
-
-pub fn build_sky_mesh(p: &Params) -> Mesh {
+pub fn build_sky_mesh() -> Mesh {
     let mut mb = MeshBuilder::with_capacity(2400);
-    let rings = 44;
-    let segments = 112;
+    let rings = 32;
+    let segments = 64;
     for r in 0..rings {
         let phi0 = r as f32 / rings as f32 * std::f32::consts::PI;
         let phi1 = (r + 1) as f32 / rings as f32 * std::f32::consts::PI;
@@ -216,22 +161,73 @@ pub fn build_sky_mesh(p: &Params) -> Mesh {
             let t0 = s as f32 / segments as f32 * std::f32::consts::TAU;
             let t1 = (s + 1) as f32 / segments as f32 * std::f32::consts::TAU;
             let point = |phi: f32, theta: f32| {
-                let dir = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
-                (dir * SKY_RADIUS, sky_color(dir, p))
+                Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin()) * SKY_RADIUS
             };
-            let (a, ca) = point(phi0, t0);
-            let (b, cb) = point(phi0, t1);
-            let (c, cc) = point(phi1, t1);
-            let (d, cd) = point(phi1, t0);
-            let ia = mb.vertex(a, Vec3::Y, ca);
-            let ib = mb.vertex(b, Vec3::Y, cb);
-            let ic = mb.vertex(c, Vec3::Y, cc);
-            let id = mb.vertex(d, Vec3::Y, cd);
-            mb.add_index_triangle(ia, ib, ic);
-            mb.add_index_triangle(ia, ic, id);
+            let (a, b, c, d) = (
+                point(phi0, t0),
+                point(phi0, t1),
+                point(phi1, t1),
+                point(phi1, t0),
+            );
+            let ia = mb.vertex_uv(a, Vec3::Y, [1.0, 1.0, 1.0], Vec2::ZERO);
+            let ib = mb.vertex_uv(b, Vec3::Y, [1.0, 1.0, 1.0], Vec2::ZERO);
+            let ic = mb.vertex_uv(c, Vec3::Y, [1.0, 1.0, 1.0], Vec2::ZERO);
+            let id = mb.vertex_uv(d, Vec3::Y, [1.0, 1.0, 1.0], Vec2::ZERO);
+            mb.add_index_triangle(ia, ic, ib);
+            mb.add_index_triangle(ia, id, ic);
         }
     }
     mb.build()
+}
+
+impl SkyMaterial {
+    pub fn from_params(p: &Params, noise: Handle<Image>, elapsed: f32) -> Self {
+        let c = |v: [f32; 3]| Vec4::new(v[0], v[1], v[2], 1.0);
+        Self {
+            uniforms: SkyUniforms {
+                sun_dir: sun_direction(p.sun_elevation).extend(0.0),
+                sun_color: c(p.sun_color),
+                zenith: c(p.sky_zenith),
+                mid: c(p.sky_mid),
+                horizon_sun: c(p.sky_horizon_sun),
+                horizon_away: c(p.sky_horizon_away),
+                glow: c(p.sky_glow),
+                fog_sun: c(p.fog_sun),
+                fog_away: c(p.fog_away),
+                cloud_lit: c(p.cloud_lit),
+                cloud_shade: c(p.cloud_shade),
+                params: Vec4::new(
+                    p.cloud_amount,
+                    p.glow,
+                    p.stars,
+                    ((p.sun_elevation + 1.0) / 2.0).clamp(0.0, 1.0),
+                ),
+                cloud_shift: Vec4::new(elapsed * 0.0006, elapsed * 0.0002, 0.0, 0.0),
+            },
+            noise,
+        }
+    }
+
+    pub fn update(&mut self, p: &Params) {
+        let c = |v: [f32; 3]| Vec4::new(v[0], v[1], v[2], 1.0);
+        self.uniforms.sun_dir = sun_direction(p.sun_elevation).extend(0.0);
+        self.uniforms.sun_color = c(p.sun_color);
+        self.uniforms.zenith = c(p.sky_zenith);
+        self.uniforms.mid = c(p.sky_mid);
+        self.uniforms.horizon_sun = c(p.sky_horizon_sun);
+        self.uniforms.horizon_away = c(p.sky_horizon_away);
+        self.uniforms.glow = c(p.sky_glow);
+        self.uniforms.fog_sun = c(p.fog_sun);
+        self.uniforms.fog_away = c(p.fog_away);
+        self.uniforms.cloud_lit = c(p.cloud_lit);
+        self.uniforms.cloud_shade = c(p.cloud_shade);
+        self.uniforms.params = Vec4::new(
+            p.cloud_amount,
+            p.glow,
+            p.stars,
+            ((p.sun_elevation + 1.0) / 2.0).clamp(0.0, 1.0),
+        );
+    }
 }
 
 pub fn spawn_fill(commands: &mut Commands) -> Entity {

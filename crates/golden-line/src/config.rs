@@ -47,8 +47,6 @@ pub const PORTAL_HALF_W: f32 = 9.0;
 
 pub const TERRAIN_HALF_W: f32 = 2600.0;
 
-pub const TREE_CELL: f32 = 50.0;
-
 pub const POLE_SPACING: f32 = 46.0;
 
 /// Speed limits of the reference ride, metres per second.

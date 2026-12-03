@@ -69,27 +69,29 @@ fn in_tunnel_between(world: &World, s0: f32, s1: f32, step: f32) -> bool {
     false
 }
 
-fn viaduct_near(world: &World, z: f32) -> Option<(usize, f32, f32)> {
+fn viaduct_near(world: &World, z: f32) -> Option<(usize, f32, f32, f32)> {
     for feature in world.terrain.near(z) {
         if feature.segment.kind != SegmentType::Viaduct {
             continue;
         }
         let (a, b) = world.terrain.bridge_span(&feature);
         if z > a - 700.0 && z < b + 700.0 {
-            return Some((feature.segment.index, a, b));
+            let floor = feature.valley.as_ref().map(|v| v.floor_y).unwrap_or(0.0);
+            return Some((feature.segment.index, a, b, floor));
         }
     }
     None
 }
 
-fn next_viaduct(world: &World, z: f32) -> Option<(usize, f32, f32)> {
+fn next_viaduct(world: &World, z: f32) -> Option<(usize, f32, f32, f32)> {
     if let Some(hit) = viaduct_near(world, z) {
         return Some(hit);
     }
     let seg = world.layout.next_of_type(SegmentType::Viaduct, z);
     let feature = world.terrain.feature(&seg);
     let (a, b) = world.terrain.bridge_span(&feature);
-    Some((seg.index, a, b))
+    let floor = feature.valley.as_ref().map(|v| v.floor_y).unwrap_or(0.0);
+    Some((seg.index, a, b, floor))
 }
 
 fn tunnel_exit_ahead(world: &World, z: f32) -> Option<f32> {
@@ -111,17 +113,19 @@ fn tunnel_exit_ahead(world: &World, z: f32) -> Option<f32> {
 fn trackside_spot(world: &World, s: f32) -> TracksideSpot {
     let z = world.track.z_of_s_at(s);
     let f = world.track.frame_at(s);
+    // Stand on the sun side, so the engine's flank and the stubble are lit
+    // rather than left as a backlit silhouette.
     let (side, lateral, ground) = {
-        let x = f.x - f.sx * 4.2;
-        let zz = f.z - f.sz * 4.2;
-        (-1.0f32, 4.2f32, world.terrain.height(x, zz, false))
+        let x = f.x + f.sx * 9.0;
+        let zz = f.z + f.sz * 9.0;
+        (1.0f32, 9.0f32, world.terrain.height(x, zz, false))
     };
     let _ = z;
     TracksideSpot {
         s,
         side,
         lateral,
-        height: clamp(ground - f.y + 0.6, -0.2, 1.0),
+        height: clamp(ground - f.y + 2.0, 0.8, 2.4),
     }
 }
 
@@ -137,7 +141,7 @@ pub fn prepare(mode: CameraMode, world: &World, ride: &mut Ride, state: &mut Sho
         }
         CameraMode::Bridge => {
             let z = world.track.z_of_s_at(ride.s_front);
-            if let Some((_, a, b)) = next_viaduct(world, z) {
+            if let Some((_, a, b, floor)) = next_viaduct(world, z) {
                 let s0 = world.track.s_of_z_at(a);
                 let s1 = world.track.s_of_z_at(b);
                 if !(ride.s_front > s0 + 45.0 && ride.s_front < s1 + 35.0) {
@@ -145,11 +149,13 @@ pub fn prepare(mode: CameraMode, world: &World, ride: &mut Ride, state: &mut Sho
                 }
                 let mid = (a + b) / 2.0;
                 let deck = world.track.y_at(mid);
-                let target = Vec3::new(world.track.x_at(mid), deck - 8.0, mid);
-                let x = world.track.x_at(mid) - 330.0;
-                let zc = mid - 150.0;
+                // Across the valley and a little down the line: the whole span
+                // stands side-on against the haze, as in the reference still.
+                let target = Vec3::new(world.track.x_at(mid), floor + (deck - floor) * 0.68, mid);
+                let x = world.track.x_at(mid) - 320.0;
+                let zc = mid - 125.0;
                 let ground = world.terrain.height(x, zc, false);
-                let position = Vec3::new(x, (ground + 14.0).max(target.y + 42.0), zc);
+                let position = Vec3::new(x, (floor + 34.0).max(ground + 9.0), zc);
                 let dist = position.distance(target);
                 let hfov = 2.0 * ((b - a) * 0.68 / dist.max(1.0)).atan();
                 let fov = clamp(
@@ -323,7 +329,9 @@ fn trackside_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotSta
     let lead = ride.speed.max(9.0) * 3.0 + 8.0;
     let needs = match &state.trackside {
         None => true,
-        Some(spot) => ride.s_front - TRAIN_LENGTH > spot.s + 55.0,
+        // Cut to a new spot before the engine reaches the lens, so the shot
+        // keeps its approach instead of dissolving into a wall of coach side.
+        Some(spot) => ride.s_front > spot.s - 8.0,
     };
     if needs {
         let mut spot = trackside_spot(world, ride.s_front + lead);
@@ -442,8 +450,8 @@ fn tunnel_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState)
 
 fn cab_pose(train: &Train) -> ShotPose {
     let loco = train.vehicles[0].pose;
-    let eye = Vec3::new(1.74, 3.18, -4.92);
-    let aim = Vec3::new(0.9, 2.05, 6.0);
+    let eye = Vec3::new(0.62, 3.02, -5.25);
+    let aim = Vec3::new(0.2, 2.55, 8.0);
     ShotPose {
         position: loco.transform_point(eye),
         target: loco.transform_point(aim),

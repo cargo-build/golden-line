@@ -3,7 +3,7 @@
 //! the silhouette and the way the plume hangs over the train.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::image::Image;
+use bevy::image::{CompressedImageFormats, Image, ImageSampler, ImageType};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
@@ -11,8 +11,9 @@ use crate::app::{RenderOrigin, Ride};
 use crate::consist::Train;
 use crate::core::Rng;
 
-const PUFFS: usize = 56;
-const LIFE: f32 = 5.0;
+const PUFFS: usize = 220;
+const LIFE: f32 = 4.8;
+const VARIANTS: usize = 8;
 
 #[derive(Component)]
 pub struct SteamPuff {
@@ -37,36 +38,60 @@ pub fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let mesh = meshes.add(Circle::new(1.0));
-    let mut pixels = vec![0u8; 64 * 64 * 4];
-    for y in 0..64 {
-        for x in 0..64 {
-            let dx = (x as f32 + 0.5) / 64.0 * 2.0 - 1.0;
-            let dy = (y as f32 + 0.5) / 64.0 * 2.0 - 1.0;
-            let r = (dx * dx + dy * dy).sqrt();
-            let alpha = (1.0 - r).clamp(0.0, 1.0).powf(1.5);
-            let i = (y * 64 + x) * 4;
-            pixels[i] = 255;
-            pixels[i + 1] = 252;
-            pixels[i + 2] = 245;
-            pixels[i + 3] = (alpha * 255.0) as u8;
-        }
-    }
-    let image = images.add(Image::new(
-        Extent3d {
-            width: 64,
-            height: 64,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        pixels,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
+    let mesh = meshes.add(Rectangle::new(2.0, 2.0));
+    let png = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/textures/puff-atlas-a.png"
     ));
+    let source = Image::from_buffer(
+        png,
+        ImageType::Extension("png"),
+        CompressedImageFormats::NONE,
+        false,
+        ImageSampler::linear(),
+        RenderAssetUsages::MAIN_WORLD,
+    )
+    .expect("puff atlas");
+    let src_w = source.width() as usize;
+    let src = source.data.as_ref().expect("puff pixels");
+    let cell = src_w / 4;
+    let mut variants = Vec::with_capacity(VARIANTS);
+    for v in 0..VARIANTS {
+        let cx = (v % 4) * cell;
+        let cy = (v / 4) * cell;
+        let mut pixels = vec![0u8; cell * cell * 4];
+        for y in 0..cell {
+            for x in 0..cell {
+                let sx = cx + x;
+                let sy = cy + y;
+                let a = src[(sy * src_w + sx) * 4 + 3] as f32 / 255.0;
+                let a = (a * 2.2).min(1.0).powf(1.15);
+                let shade = 1.06 - 0.40 * (y as f32 / cell as f32);
+                let i = (y * cell + x) * 4;
+                pixels[i] = (247.0 * shade) as u8;
+                pixels[i + 1] = (243.0 * shade) as u8;
+                pixels[i + 2] = (236.0 * shade) as u8;
+                pixels[i + 3] = (a * 255.0) as u8;
+            }
+        }
+        variants.push(images.add(Image::new(
+            Extent3d {
+                width: cell as u32,
+                height: cell as u32,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            pixels,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::RENDER_WORLD,
+        )));
+    }
+    let mut rng = Rng::new(0x5f3a_91c2);
     for _ in 0..PUFFS {
+        let image = variants[(rng.range(0.0, VARIANTS as f32) as usize).min(VARIANTS - 1)].clone();
         let material = materials.add(StandardMaterial {
             base_color: Color::srgba(0.96, 0.93, 0.88, 0.0),
-            base_color_texture: Some(image.clone()),
+            base_color_texture: Some(image),
             unlit: true,
             alpha_mode: AlphaMode::Blend,
             cull_mode: None,
@@ -110,7 +135,7 @@ pub fn update(
     let loco = train.vehicles[0].pose;
     let chimney = loco.transform_point(Vec3::new(0.0, 4.12, 4.85));
     steam.timer += dt;
-    if steam.timer > 0.05 && ride.speed > 0.4 {
+    if steam.timer > 0.055 && ride.speed > 0.4 {
         steam.timer = 0.0;
         let index = steam.next % PUFFS;
         steam.next += 1;
@@ -120,12 +145,14 @@ pub fn update(
             steam.rng.range(-0.25, 0.25),
         );
         let forward = loco.rotation * Vec3::Z;
-        let velocity = forward * (ride.speed * 0.86) + Vec3::Y * steam.rng.range(0.8, 1.3);
+        let velocity = forward * (ride.speed * 0.9)
+            + Vec3::Y * steam.rng.range(0.55, 1.15)
+            + Vec3::new(0.85, 0.0, -0.35);
         if let Some((mut puff, mut transform, mut visibility)) = puffs.iter_mut().nth(index) {
             puff.active = true;
             puff.age = 0.0;
             puff.velocity = velocity;
-            puff.size = steam.rng.range(0.6, 1.0);
+            puff.size = steam.rng.range(0.9, 1.5);
             transform.translation = chimney + jitter - Vec3::Z * origin.0;
             *visibility = Visibility::Visible;
         }
@@ -150,15 +177,23 @@ pub fn update(
         puff.velocity *= 1.0 - dt * 0.55;
         puff.velocity.y += dt * 0.12;
         transform.translation += puff.velocity * dt;
-        let grow = 1.0 + t * 1.8;
+        let grow = 1.0 + t * 1.6;
         let scale = puff.size * grow;
         transform.scale = Vec3::new(scale, scale, scale);
         let to_camera = (camera_position - transform.translation).normalize_or_zero();
         transform.rotation = Quat::from_rotation_arc(Vec3::Z, to_camera);
         *visibility = Visibility::Visible;
-        let alpha = (t * 14.0).min(1.0) * (1.0 - t).powf(1.3) * 0.45;
+        let alpha = (t * 18.0).min(1.0) * (1.0 - t).powf(1.2) * 0.38;
         if let Some(mut material) = materials.get_mut(&puff.material) {
-            material.base_color = Color::srgba(0.97, 0.94, 0.89, alpha);
+            // Young steam is warm white; older billows cool and darken, so the
+            // trail has depth against a bright evening sky.
+            let shade = 1.08 - t * 0.22;
+            material.base_color = Color::srgba(
+                (0.99 * shade).min(1.6),
+                (0.965 * shade).min(1.6),
+                (0.92 * shade).min(1.6),
+                alpha,
+            );
         }
     }
 }

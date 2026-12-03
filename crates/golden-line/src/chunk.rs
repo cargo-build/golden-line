@@ -9,7 +9,7 @@ use bevy::render::mesh::Mesh;
 
 use crate::config::{
     CHUNK_LEN, OPENING_STRETCH, POLE_SPACING, PORTAL_HALF_W, RAIL_CENTRE, RAIL_HEAD_W,
-    TERRAIN_HALF_W, TREE_CELL, TUNNEL_HALF_W, TUNNEL_SPRING,
+    TERRAIN_HALF_W, TUNNEL_HALF_W, TUNNEL_SPRING,
 };
 use crate::core::{hash_float, lin, smoothstep};
 use crate::layout::SegmentType;
@@ -408,37 +408,59 @@ fn add_tree(
     // Cells from the exact upstream foliage atlas (4x4): broad clumps 0-2,
     // spruce 3/4, pine 5/6, birch 8, poplar 9, bracken 11, spruce top 12.
     let (cell, width, height, centre) = match kind {
-        0 => (3, 3.4, 5.8, 3.1),
-        1 => (5, 3.2, 6.2, 3.4),
-        2 => (0, 4.8, 4.8, 3.0),
-        3 => (9, 2.3, 6.8, 3.4),
-        _ => (11, 2.6, 2.0, 0.9),
+        0 => (3, 6.0, 9.6, 5.0),
+        1 => (5, 5.6, 10.2, 5.3),
+        2 => (0, 8.2, 7.8, 6.0),
+        3 => (9, 4.8, 10.0, 6.5),
+        _ => (11, 4.2, 3.2, 1.6),
     };
     let uv = cell_uv(cell, 4, 4);
-    let c = [0.92 + 0.08 * tint, 0.92 + 0.08 * tint, 0.92 + 0.08 * tint];
-    for angle in [0.0f32, std::f32::consts::FRAC_PI_2] {
+    // A few broadleaf crowns are turned to autumn; the rest stay green. The
+    // decoded sheet holds green, so a warm multiplier shifts a whole crown.
+    let autumn = kind == 2 && tint > 0.84;
+    let c = if autumn {
+        [2.1, 0.86, 0.30]
+    } else {
+        let v = 0.82 + 0.3 * tint;
+        // Drift whole crowns between deep green and olive so a stand of trees
+        // never reads as one flat colour.
+        [v * (0.82 + 0.32 * tint), v, v * (0.78 + 0.2 * (1.0 - tint))]
+    };
+    for (i, angle) in [
+        0.0f32,
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::FRAC_PI_4,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let dir = Vec3::new(angle.cos(), 0.0, angle.sin());
         let a = base + dir * (-width * 0.5) + Vec3::Y * (centre - height * 0.5);
         let b = base + dir * (width * 0.5) + Vec3::Y * (centre - height * 0.5);
         let cc = base + dir * (width * 0.5) + Vec3::Y * (centre + height * 0.5);
         let d = base + dir * (-width * 0.5) + Vec3::Y * (centre + height * 0.5);
-        leaves.quad_uv(a, b, cc, d, Vec3::Y, c, uv);
+        let shade = if i == 2 { 0.82 } else { 1.0 };
+        let card = [c[0] * shade, c[1] * shade, c[2] * shade];
+        // A vertical card catches the low sun on one face; a horizontal normal
+        // left every crown in its own shadow.
+        let normal = Vec3::new(-dir.z, 0.12, dir.x).normalize();
+        leaves.quad_uv(a, b, cc, d, normal, card, uv);
     }
 }
 
 fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
     let mut z = z0;
     while z < z1 {
-        let mut d = -58.0;
-        while d < 58.0 {
+        let mut d = -190.0;
+        while d < 190.0 {
             let x = world.track.x_at(z) + d;
             let field = world.terrain.field_at(x, z);
             let opening = z > OPENING_STRETCH.z0 && z < OPENING_STRETCH.z1;
             let near_verge = d.abs() < 20.0;
-            if opening || near_verge {
+            if opening || near_verge || d.abs() < 180.0 {
                 let level = world.terrain.water_level_at(x, z);
                 let h = world.terrain.height(x, z, true);
-                if level.map(|l| h < l + 0.3).unwrap_or(false) || d.abs() < 3.4 {
+                if level.map(|l| h < l + 0.3).unwrap_or(false) || d.abs() < 9.5 {
                     d += 1.4;
                     continue;
                 }
@@ -452,7 +474,7 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                     hash_float((x * 5.0) as i32, (z * 5.0) as i32, 42) * std::f32::consts::PI;
                 let dir = Vec3::new(angle.cos(), 0.0, angle.sin());
                 let (u0, v0, u1, v1, width, height) = if field.kind == 0 {
-                    (0.0, 0.5, 1.0, 0.75, 1.5, 0.95)
+                    (0.0, 0.5, 1.0, 0.75, 1.35, 0.85)
                 } else {
                     (0.0, 0.75, 1.0, 1.0, 1.25, 0.55)
                 };
@@ -463,7 +485,9 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                 let grass_b = lin(0x758032);
                 let color = match field.kind {
                     0 => crate::core::mix3(wheat_a, wheat_b, field.tint),
-                    1 | 4 => crate::core::mix3(grass_a, grass_b, field.tint),
+                    2 => crate::core::mix3(wheat_a, grass_b, field.tint * 0.7),
+                    3 => grass_a,
+                    1 | 4 | 5 => crate::core::mix3(grass_a, grass_b, field.tint),
                     _ => grass_a,
                 };
                 let color = [color[0] * 1.15, color[1] * 1.15, color[2] * 1.15];
@@ -480,63 +504,78 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                 ];
                 mb.quad_uv(a, b, c, d, Vec3::Y, color, uv);
             }
-            d += if opening { 1.4 } else { 2.2 };
+            let wide = d.abs() > 60.0;
+            d += if opening {
+                1.4
+            } else if wide {
+                5.5
+            } else {
+                2.4
+            };
         }
         z += if z > OPENING_STRETCH.z0 && z < OPENING_STRETCH.z1 {
             1.4
         } else {
-            2.2
+            2.4
         };
     }
 }
 
 fn add_trees(opaque: &mut MeshBuilder, leaves: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
     let terrain = &world.terrain;
-    let mut z = z0 - TREE_CELL;
-    while z < z1 + TREE_CELL {
-        let mut d = -820.0;
-        while d < 820.0 {
-            let ix = (d / TREE_CELL).floor() as i32;
-            let iz = (z / TREE_CELL).floor() as i32;
-            let jx = hash_float(ix, iz, 21);
-            let jz = hash_float(ix, iz, 22);
-            let cell_x = (ix as f32 + 0.15 + 0.7 * jx) * TREE_CELL;
-            let cell_z = (iz as f32 + 0.15 + 0.7 * jz) * TREE_CELL;
-            let x = world.track.x_at(cell_z) + cell_x;
-            if cell_z > z0 && cell_z < z1 && cell_x.abs() < 820.0 {
-                let h = terrain.height(x, cell_z, false);
-                let slope = (terrain.height(x + 2.0, cell_z, false)
-                    - terrain.height(x - 2.0, cell_z, false))
-                    / 4.0;
-                let biome = terrain.biome_at(cell_z);
-                let f = terrain.forest_at(x, cell_z, h, slope, cell_x, biome);
-                let roll = hash_float(ix, iz, 23);
-                if roll < f * 0.95 && cell_x.abs() > 7.0 {
-                    let kind = if biome.pine > 0.4 || f > 0.65 {
-                        if hash_float(ix, iz, 24) < 0.55 { 0 } else { 1 }
-                    } else if hash_float(ix, iz, 25) < 0.32 {
-                        2
-                    } else if hash_float(ix, iz, 26) < 0.18 {
-                        3
-                    } else if hash_float(ix, iz, 27) < 0.3 {
-                        4
-                    } else {
-                        2
-                    };
-                    let scale = 0.75 + hash_float(ix, iz, 28) * 0.7;
-                    add_tree(
-                        opaque,
-                        leaves,
-                        kind,
-                        Vec3::new(x, h, cell_z),
-                        scale,
-                        hash_float(ix, iz, 29),
-                    );
+    // Jittered bands, coarser away from the line, as in the upstream world: the
+    // sparse 50 m grid left the country almost bare next to its dense woods.
+    const BANDS: &[(f32, f32, f32)] =
+        &[(7.0, 240.0, 1.0), (14.0, 640.0, 1.25), (24.0, 1500.0, 1.5)];
+    for (bi, &(step, max_d, boost)) in BANDS.iter().enumerate() {
+        let min_d = if bi == 0 { 0.0 } else { BANDS[bi - 1].1 };
+        for sign in [-1.0f32, 1.0] {
+            let mut z = z0 - step;
+            let mut iz = 0i32;
+            while z < z1 + step {
+                let zj = z + (0.1 + 0.8 * hash_float(iz, bi as i32, 31 + sign as i32)) * step;
+                let mut d = min_d;
+                let mut id = 0i32;
+                while d < max_d {
+                    let dj = (d + (0.1 + 0.8 * hash_float(id, bi as i32, 37 + sign as i32)) * step)
+                        * sign;
+                    let x = world.track.x_at(zj) + dj;
+                    let h = terrain.height(x, zj, false);
+                    let slope = (terrain.height(x + step * 0.5, zj, false)
+                        - terrain.height(x - step * 0.5, zj, false))
+                        / step;
+                    let biome = terrain.biome_at(zj);
+                    let f = terrain.forest_at(x, zj, h, slope, dj, biome);
+                    let roll = hash_float(iz, id, 23 + bi as i32 + sign as i32);
+                    if roll < f * boost && dj.abs() > 14.0 {
+                        let kind = if biome.pine > 0.55 || biome.tunnel > 0.45 {
+                            if hash_float(iz, id, 24) < 0.55 { 0 } else { 1 }
+                        } else if hash_float(iz, id, 25) < 0.32 {
+                            2
+                        } else if hash_float(iz, id, 26) < 0.24 {
+                            3
+                        } else if hash_float(iz, id, 27) < 0.28 {
+                            4
+                        } else {
+                            2
+                        };
+                        let scale = 0.7 + hash_float(iz, id, 28) * 1.3;
+                        add_tree(
+                            opaque,
+                            leaves,
+                            kind,
+                            Vec3::new(x, h, zj),
+                            scale,
+                            hash_float(iz, id, 29),
+                        );
+                    }
+                    d += step;
+                    id += 1;
                 }
+                z += step;
+                iz += 1;
             }
-            d += TREE_CELL;
         }
-        z += TREE_CELL;
     }
 
     // The opening's composed tree line along the lane, from the reference.
@@ -595,7 +634,6 @@ fn add_trees(opaque: &mut MeshBuilder, leaves: &mut MeshBuilder, world: &World, 
 
 fn add_bridges(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
     let stone = lin(0x8a7a63);
-    let stone_dark = lin(0x655847);
     let iron = lin(0x3a3d3c);
     let terrain = &world.terrain;
     for feature in terrain.near((z0 + z1) / 2.0) {
@@ -676,24 +714,207 @@ fn add_bridges(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
             z = zb;
         }
         if viaduct {
-            let mut z = a.max(z0);
-            while z < b.min(z1) {
-                let f = world.track.frame_at(world.track.s_of_z_at(z));
-                let x = f.x;
-                let ground = terrain.height(x, z, false);
-                let bottom = ground - 2.0;
-                let top = f.y - 1.6;
-                if top > bottom {
-                    let mid = (bottom + top) / 2.0;
-                    mb.add_box_rot(
-                        Vec3::new(x, mid, z),
-                        Vec3::new(1.8, (top - bottom) / 2.0, 1.1),
-                        Quat::from_rotation_y(f.heading),
-                        stone_dark,
-                    );
-                }
-                z += 24.0;
+            add_viaduct(mb, world, a, b, z0, z1);
+        }
+    }
+}
+
+/// The masonry viaduct: a continuous deck on tapered piers with semicircular
+/// arches, spandrel walls and a soffit, following the curve of the line.
+fn add_viaduct(mb: &mut MeshBuilder, world: &World, a: f32, b: f32, z0: f32, z1: f32) {
+    let terrain = &world.terrain;
+    let track = &world.track;
+    let stone = lin(0xd8c6a8);
+    let stone_dark = lin(0xa08d74);
+    let stone_soot = lin(0x746452);
+    let s_a = track.s_of_z_at(a);
+    let s_b = track.s_of_z_at(b);
+    let length = s_b - s_a;
+    let bays = ((length / 21.4).round() as usize).max(3);
+    let bay = length / bays as f32;
+    let half = 3.55f32;
+    let pier_t = 3.5f32;
+    let radius = (bay - pier_t) * 0.5;
+    let deck_bottom = -1.35f32;
+    let parapet = 0.85f32;
+
+    let deck_y_at = |s: f32| {
+        let f = track.frame_at(s);
+        f.y
+    };
+    let bay_frame = |s: f32| track.frame_at(s);
+
+    // Piers first, then the arch walls that spring from them.
+    for i in 0..=bays {
+        let s = s_a + i as f32 * bay;
+        let f = bay_frame(s);
+        let z = f.z;
+        if z < z0 - 30.0 || z > z1 + 30.0 {
+            continue;
+        }
+        let deck = deck_y_at(s);
+        let spring = deck - 2.55 - radius;
+        let ground = terrain
+            .height(f.x - f.sx * half, z, false)
+            .min(terrain.height(f.x + f.sx * half, z, false))
+            .min(terrain.height(f.x, z, false));
+        let bottom = (ground - 2.2).min(spring - 2.5);
+        if spring <= bottom {
+            continue;
+        }
+        let batter = (spring - bottom) / 25.0;
+        let half_s = pier_t * 0.5 + batter;
+        let half_d = half + batter * 1.1;
+        let top = spring;
+        let tone = 0.88 + hash_float(i as i32, 3, 71) * 0.22;
+        let color = [
+            stone_dark[0] * tone,
+            stone_dark[1] * tone,
+            stone_dark[2] * tone,
+        ];
+        // Four tapered corner posts make a battered shaft without a new mesh primitive.
+        let p = |sgn_s: f32, sgn_d: f32, y: f32, half_s: f32, half_d: f32| {
+            let g = bay_frame(s + sgn_s * half_s);
+            Vec3::new(g.x + g.sx * sgn_d * half_d, y, g.z + g.sz * sgn_d * half_d)
+        };
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        for k in 0..4 {
+            let (s0, d0) = corners[k];
+            let (s1, d1) = corners[(k + 1) % 4];
+            let a0 = p(s0, d0, bottom, half_s, half_d);
+            let a1 = p(s1, d1, bottom, half_s, half_d);
+            let b0 = p(s0, d0, top, pier_t * 0.5, half + 0.1);
+            let b1 = p(s1, d1, top, pier_t * 0.5, half + 0.1);
+            mb.quad(a0, a1, b1, b0, color);
+        }
+    }
+
+    // Arch spandrels, rings and soffits, one bay at a time.
+    for i in 0..bays {
+        let s0 = s_a + i as f32 * bay;
+        let s1 = s0 + bay;
+        let mid_s = (s0 + s1) * 0.5;
+        let mid = bay_frame(mid_s);
+        if mid.z < z0 - 60.0 || mid.z > z1 + 60.0 {
+            continue;
+        }
+        let deck = deck_y_at(mid_s);
+        let crown = deck - 2.55;
+        let spring = crown - radius;
+        let steps = 26;
+        let mut prev: Option<[(Vec3, Vec3, Vec3, Vec3); 4]> = None;
+        for k in 0..=steps {
+            let u = k as f32 / steps as f32;
+            let s = s0 + (s1 - s0) * u;
+            let f = bay_frame(s);
+            let ds = s - mid_s;
+            let arch = spring + (radius * radius - ds * ds).max(0.0).sqrt();
+            let top = f.y + deck_bottom + 0.05;
+            let arch = arch.min(top);
+            let side = |d: f32, y: f32| Vec3::new(f.x + f.sx * d, y, f.z + f.sz * d);
+            let entry = [
+                (
+                    side(-half, arch),
+                    side(-half, top),
+                    side(half, top),
+                    side(half, arch),
+                ),
+                (
+                    side(-half - 0.12, arch),
+                    side(-half - 0.12, arch + 0.42),
+                    side(-half, arch + 0.42),
+                    side(-half, arch),
+                ),
+                (
+                    side(half, arch),
+                    side(half, arch + 0.42),
+                    side(half + 0.12, arch + 0.42),
+                    side(half + 0.12, arch),
+                ),
+                (
+                    side(-half, arch - 0.06),
+                    side(half, arch - 0.06),
+                    side(half, arch),
+                    side(-half, arch),
+                ),
+            ];
+            if let Some(q) = prev {
+                // Outer spandrel faces (the wall above the arch opening).
+                mb.quad(q[0].0, q[0].1, entry[0].1, entry[0].0, stone);
+                mb.quad(q[0].3, entry[0].3, entry[0].2, q[0].2, stone);
+                // Voussoir rings: a proud band around the opening on each face.
+                mb.quad(q[1].0, q[1].1, entry[1].1, entry[1].0, stone_dark);
+                mb.quad(q[1].3, entry[1].3, entry[1].2, q[1].2, stone_dark);
+                mb.quad(q[2].0, q[2].1, entry[2].1, entry[2].0, stone_dark);
+                mb.quad(q[2].3, entry[2].3, entry[2].2, q[2].2, stone_dark);
+                // Soffit under the arch.
+                mb.quad(q[3].0, q[3].1, entry[3].1, entry[3].0, stone_soot);
             }
+            prev = Some(entry);
+        }
+    }
+
+    // Continuous deck, parapets and coping, sampled along the line.
+    let step = 6.0;
+    let from = a.max(z0 - 20.0);
+    let to = b.min(z1 + 20.0);
+    let mut z = from;
+    while z < to {
+        let zb = (z + step).min(to);
+        let fa = bay_frame(track.s_of_z_at(z));
+        let fb = bay_frame(track.s_of_z_at(zb));
+        let pa = |d: f32, y: f32| Vec3::new(fa.x + fa.sx * d, fa.y + y, fa.z + fa.sz * d);
+        let pb = |d: f32, y: f32| Vec3::new(fb.x + fb.sx * d, fb.y + y, fb.z + fb.sz * d);
+        let top = deck_bottom + 0.05;
+        // deck underside and outer faces
+        mb.quad(
+            pa(-half, top),
+            pa(half, top),
+            pb(half, top),
+            pb(-half, top),
+            stone_dark,
+        );
+        for side in [-1.0f32, 1.0] {
+            mb.quad(
+                pa(side * half, top),
+                pa(side * half, top - 0.55),
+                pb(side * half, top - 0.55),
+                pb(side * half, top),
+                stone,
+            );
+            mb.quad(
+                pa(side * (half + 0.35), -0.25),
+                pa(side * (half + 0.35), parapet),
+                pb(side * (half + 0.35), parapet),
+                pb(side * (half + 0.35), -0.25),
+                stone,
+            );
+            mb.quad(
+                pa(side * half, parapet),
+                pa(side * (half + 0.35), parapet),
+                pb(side * (half + 0.35), parapet),
+                pb(side * half, parapet),
+                stone_dark,
+            );
+        }
+        z = zb;
+    }
+
+    // Abutments where the masonry meets the hillsides.
+    for (end_s, dir) in [(s_a, -1.0f32), (s_b, 1.0)] {
+        let f = bay_frame(end_s + dir * 2.0);
+        if f.z < z0 - 30.0 || f.z > z1 + 30.0 {
+            continue;
+        }
+        let ground = terrain.height(f.x, f.z, false) - 1.5;
+        let top = f.y - 0.35;
+        if top > ground {
+            mb.add_box_rot(
+                Vec3::new(f.x, (ground + top) * 0.5, f.z),
+                Vec3::new(half + 0.9, (top - ground) * 0.5, 3.0),
+                Quat::from_rotation_y(f.heading),
+                stone,
+            );
         }
     }
 }
@@ -989,7 +1210,7 @@ fn add_water(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                 let a1 = (i + 1) as f32 / segments as f32 * std::f32::consts::TAU;
                 let p0 = center + Vec3::new(a0.cos() * lake.rx, 0.0, a0.sin() * lake.rz);
                 let p1 = center + Vec3::new(a1.cos() * lake.rx, 0.0, a1.sin() * lake.rz);
-                mb.triangle_n(center, p0, p1, Vec3::Y, white);
+                mb.triangle_n(center, p1, p0, Vec3::Y, white);
             }
         } else if let Some(river) = &feature.river {
             if (river.zr - z0).abs() > CHUNK_LEN * 3.0 {
@@ -1004,7 +1225,7 @@ fn add_water(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                 let a = Vec3::new(x, river.level, zc - w);
                 let b = Vec3::new(x, river.level, zc + w);
                 if let Some((pa, pb)) = prev {
-                    mb.quad_n(pa, a, b, pb, Vec3::Y, white);
+                    mb.quad_n(pa, pb, b, a, Vec3::Y, white);
                 }
                 prev = Some((a, b));
                 x += 25.0;
@@ -1020,7 +1241,7 @@ fn add_water(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                 let a = Vec3::new(x, v.level, zc - 15.0);
                 let b = Vec3::new(x, v.level, zc + 15.0);
                 if let Some((pa, pb)) = prev {
-                    mb.quad_n(pa, a, b, pb, Vec3::Y, white);
+                    mb.quad_n(pa, pb, b, a, Vec3::Y, white);
                 }
                 prev = Some((a, b));
                 x += 25.0;
