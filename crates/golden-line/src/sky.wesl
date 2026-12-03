@@ -27,7 +27,9 @@ struct SkyUniforms {
 @group(3) @binding(2) var noise_sampler: sampler;
 
 fn noise_at(p: vec2<f32>) -> vec4<f32> {
-    return textureSample(noise_tex, noise_sampler, p);
+    // The sky mesh has no meaningful UVs, so implicit mip selection blurs the
+    // cloud sheet into a grey wash. The coverage is authored for level zero.
+    return textureSampleLevel(noise_tex, noise_sampler, p, 0.0);
 }
 
 fn cloud_density(p: vec2<f32>) -> f32 {

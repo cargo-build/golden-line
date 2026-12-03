@@ -474,7 +474,7 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                     hash_float((x * 5.0) as i32, (z * 5.0) as i32, 42) * std::f32::consts::PI;
                 let dir = Vec3::new(angle.cos(), 0.0, angle.sin());
                 let (u0, v0, u1, v1, width, height) = if field.kind == 0 {
-                    (0.0, 0.5, 1.0, 0.75, 1.35, 0.85)
+                    (0.0, 0.5, 1.0, 0.75, 1.5, 0.9)
                 } else {
                     (0.0, 0.75, 1.0, 1.0, 1.25, 0.55)
                 };
