@@ -210,9 +210,21 @@ fn add_terrain(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
             let v = j * nc + i;
             let p = positions[v];
             let ny = normals[v].y.max(0.05);
-            colors[v] = terrain
+            let mut color = terrain
                 .material_at(p.x, all[j].z, p.y, ny, columns[i], biome)
                 .color;
+            // Darken the ground under dense woods so a distant hillside reads
+            // as forest, not as the field colour showing between tree cards.
+            if columns[i].abs() > 14.0 {
+                let slope = (1.0 - ny * ny).max(0.0).sqrt() / ny;
+                let f = terrain.forest_at(p.x, all[j].z, p.y, slope, columns[i], biome);
+                let k = (f * 0.5).min(0.55);
+                let dark = lin(0x26351a);
+                for c in 0..3 {
+                    color[c] = color[c] * (1.0 - k) + dark[c] * k;
+                }
+            }
+            colors[v] = color;
         }
     }
 

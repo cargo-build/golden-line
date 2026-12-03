@@ -450,8 +450,8 @@ fn tunnel_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState)
 
 fn cab_pose(train: &Train) -> ShotPose {
     let loco = train.vehicles[0].pose;
-    let eye = Vec3::new(0.62, 3.02, -5.25);
-    let aim = Vec3::new(0.2, 2.55, 8.0);
+    let eye = Vec3::new(1.74, 3.18, -4.92);
+    let aim = Vec3::new(0.9, 2.05, 6.0);
     ShotPose {
         position: loco.transform_point(eye),
         target: loco.transform_point(aim),
