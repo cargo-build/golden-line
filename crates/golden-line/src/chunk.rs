@@ -420,12 +420,25 @@ fn add_tree(
     // Cells from the exact upstream foliage atlas (4x4): broad clumps 0-2,
     // spruce 3/4, pine 5/6, birch 8, poplar 9, bracken 11, spruce top 12.
     let (cell, width, height, centre) = match kind {
-        0 => (3, 6.0, 9.6, 5.0),
-        1 => (5, 5.6, 10.2, 5.3),
-        2 => (0, 8.2, 7.8, 6.0),
-        3 => (9, 4.8, 10.0, 6.5),
+        0 => (if tint < 0.5 { 3 } else { 4 }, 6.0, 9.6, 5.0),
+        1 => (if tint < 0.5 { 5 } else { 6 }, 5.6, 10.2, 5.3),
+        2 => (
+            if tint < 0.34 {
+                0
+            } else if tint < 0.67 {
+                1
+            } else {
+                2
+            },
+            8.2,
+            7.8,
+            6.0,
+        ),
+        3 => (if tint < 0.5 { 9 } else { 8 }, 4.8, 10.0, 6.5),
         _ => (11, 4.2, 3.2, 1.6),
     };
+    let width = width * (0.9 + 0.22 * tint);
+    let height = height * (0.92 + 0.18 * (1.0 - tint));
     let uv = cell_uv(cell, 4, 4);
     // A few broadleaf crowns are turned to autumn; the rest stay green. The
     // decoded sheet holds green, so a warm multiplier shifts a whole crown.
