@@ -224,6 +224,16 @@ fn add_terrain(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                     color[c] = color[c] * (1.0 - k) + dark[c] * k;
                 }
             }
+            // Far country takes the blue-grey of the air rather than the warm
+            // field colour, so the geometric ridges sit under the painted ones.
+            let ad = columns[i].abs();
+            if ad > 700.0 {
+                let k = ((ad - 700.0) / 1500.0).clamp(0.0, 1.0) * 0.55;
+                let air = [0.38f32, 0.42, 0.50];
+                for c in 0..3 {
+                    color[c] = color[c] * (1.0 - k) + air[c] * k;
+                }
+            }
             colors[v] = color;
         }
     }
@@ -406,6 +416,144 @@ fn add_tree(
     base: Vec3,
     scale: f32,
     tint: f32,
+    near: bool,
+) {
+    if near {
+        add_tree_near(opaque, leaves, kind, base, scale, tint);
+    } else {
+        add_tree_far(opaque, leaves, kind, base, scale, tint);
+    }
+}
+
+/// A clustered crown for trees close enough to the line to show their shape:
+/// several overlapping leaf cards on a short trunk instead of one flat cutout.
+fn add_tree_near(
+    opaque: &mut MeshBuilder,
+    leaves: &mut MeshBuilder,
+    kind: u8,
+    base: Vec3,
+    scale: f32,
+    tint: f32,
+) {
+    let trunk = lin(0x4a3522);
+    let autumn = kind == 2 && tint > 0.84;
+    let c = if autumn {
+        [2.1, 0.86, 0.30]
+    } else {
+        let v = 0.82 + 0.3 * tint;
+        [v * (0.82 + 0.32 * tint), v, v * (0.78 + 0.2 * (1.0 - tint))]
+    };
+    let cell = match kind {
+        0 => {
+            if tint < 0.5 {
+                3
+            } else {
+                4
+            }
+        }
+        1 => {
+            if tint < 0.5 {
+                5
+            } else {
+                6
+            }
+        }
+        2 => {
+            if tint < 0.34 {
+                0
+            } else if tint < 0.67 {
+                1
+            } else {
+                2
+            }
+        }
+        3 => {
+            if tint < 0.5 {
+                9
+            } else {
+                8
+            }
+        }
+        _ => 11,
+    };
+    let trunk_h = match kind {
+        0 | 1 => 2.2,
+        2 => 3.2,
+        3 => 4.2,
+        _ => 0.6,
+    } * scale;
+    opaque.add_cylinder(
+        base + Vec3::Y * trunk_h * 0.5,
+        0.17 * scale,
+        trunk_h * 0.5,
+        Vec3::Y,
+        6,
+        trunk,
+    );
+
+    // (height above base, card width, card height), in metres before scale.
+    let tiers: &[(f32, f32, f32)] = match kind {
+        0 | 1 => &[
+            (2.2, 5.4, 3.2),
+            (4.0, 4.8, 3.0),
+            (5.8, 3.9, 2.7),
+            (7.4, 3.0, 2.4),
+            (8.9, 2.2, 2.0),
+        ],
+        2 => &[
+            (5.0, 4.8, 3.8),
+            (4.3, 4.0, 3.2),
+            (4.1, 3.8, 3.0),
+            (6.2, 3.4, 2.8),
+        ],
+        3 => &[(4.2, 3.2, 4.2), (6.6, 2.8, 3.8), (9.0, 2.2, 3.2)],
+        _ => &[(1.2, 3.4, 2.4), (2.0, 2.8, 2.0)],
+    };
+    let clusters: &[(f32, f32)] = match kind {
+        2 => &[(0.0, 0.0), (2.1, 0.7), (-1.8, -1.0), (0.5, 1.0)],
+        3 => &[(0.0, 0.0), (0.7, 0.4), (-0.6, -0.5)],
+        _ => &[(0.0, 0.0)],
+    };
+    let uv = cell_uv(cell, 4, 4);
+    for (i, &(y, w, h)) in tiers.iter().enumerate() {
+        let (ox, oz) = clusters
+            .get(i.min(clusters.len() - 1))
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let centre = base + Vec3::new(ox * scale, y * scale, oz * scale);
+        let width = w * scale;
+        let height = h * scale;
+        let shade = [1.0f32, 0.93, 1.06, 0.88][i % 4];
+        let card = [c[0] * shade, c[1] * shade, c[2] * shade];
+        let angles: &[f32] = if kind <= 1 || kind == 3 {
+            &[0.0f32, std::f32::consts::FRAC_PI_2]
+        } else {
+            &[
+                0.0f32,
+                std::f32::consts::FRAC_PI_3,
+                2.0 * std::f32::consts::FRAC_PI_3,
+            ]
+        };
+        for &angle in angles {
+            let dir = Vec3::new(angle.cos(), 0.0, angle.sin());
+            let a = centre - dir * (width * 0.5) - Vec3::Y * (height * 0.5);
+            let b = centre + dir * (width * 0.5) - Vec3::Y * (height * 0.5);
+            let cc = centre + dir * (width * 0.5) + Vec3::Y * (height * 0.5);
+            let d = centre - dir * (width * 0.5) + Vec3::Y * (height * 0.5);
+            let normal = Vec3::new(-dir.z, 0.12, dir.x).normalize();
+            leaves.quad_uv(a, b, cc, d, normal, card, uv);
+        }
+    }
+}
+
+/// The distant cutout: trunk plus three crossed crown cards, cheap to stream.
+fn add_tree_far(
+    opaque: &mut MeshBuilder,
+    leaves: &mut MeshBuilder,
+    kind: u8,
+    base: Vec3,
+    scale: f32,
+    tint: f32,
 ) {
     let trunk = lin(0x4a3522);
     let trunk_h = if kind <= 1 { 2.4 } else { 2.0 } * scale;
@@ -417,8 +565,6 @@ fn add_tree(
         6,
         trunk,
     );
-    // Cells from the exact upstream foliage atlas (4x4): broad clumps 0-2,
-    // spruce 3/4, pine 5/6, birch 8, poplar 9, bracken 11, spruce top 12.
     let (cell, width, height, centre) = match kind {
         0 => (if tint < 0.5 { 3 } else { 4 }, 6.0, 9.6, 5.0),
         1 => (if tint < 0.5 { 5 } else { 6 }, 5.6, 10.2, 5.3),
@@ -440,15 +586,11 @@ fn add_tree(
     let width = width * (0.9 + 0.22 * tint);
     let height = height * (0.92 + 0.18 * (1.0 - tint));
     let uv = cell_uv(cell, 4, 4);
-    // A few broadleaf crowns are turned to autumn; the rest stay green. The
-    // decoded sheet holds green, so a warm multiplier shifts a whole crown.
     let autumn = kind == 2 && tint > 0.84;
     let c = if autumn {
         [2.1, 0.86, 0.30]
     } else {
         let v = 0.82 + 0.3 * tint;
-        // Drift whole crowns between deep green and olive so a stand of trees
-        // never reads as one flat colour.
         [v * (0.82 + 0.32 * tint), v, v * (0.78 + 0.2 * (1.0 - tint))]
     };
     for (i, angle) in [
@@ -466,8 +608,6 @@ fn add_tree(
         let d = base + dir * (-width * 0.5) + Vec3::Y * (centre + height * 0.5);
         let shade = if i == 2 { 0.82 } else { 1.0 };
         let card = [c[0] * shade, c[1] * shade, c[2] * shade];
-        // A vertical card catches the low sun on one face; a horizontal normal
-        // left every crown in its own shadow.
         let normal = Vec3::new(-dir.z, 0.12, dir.x).normalize();
         leaves.quad_uv(a, b, cc, d, normal, card, uv);
     }
@@ -614,6 +754,7 @@ fn add_trees(opaque: &mut MeshBuilder, leaves: &mut MeshBuilder, world: &World, 
                             Vec3::new(x, h, zj),
                             scale,
                             hash_float(iz, id, 29),
+                            dj.abs() > 60.0 && dj.abs() < 340.0,
                         );
                     }
                     d += step;
@@ -670,7 +811,15 @@ fn add_trees(opaque: &mut MeshBuilder, leaves: &mut MeshBuilder, world: &World, 
         }
         let x = world.track.x_at(*z) + d;
         let h = world.terrain.height(x, *z, true);
-        add_tree(opaque, leaves, *kind, Vec3::new(x, h, *z), *scale, 0.4);
+        add_tree(
+            opaque,
+            leaves,
+            *kind,
+            Vec3::new(x, h, *z),
+            *scale,
+            0.4,
+            true,
+        );
     }
 
     // Keep the opening's crop clear of stray saplings.
