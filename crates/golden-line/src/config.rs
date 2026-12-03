@@ -13,7 +13,7 @@ pub const LAYOUT_BEGIN_Z: f32 = -2000.0;
 pub const OPENING_STRETCH: OpeningStretch = OpeningStretch {
     z0: 1545.0,
     z1: 2110.0,
-    near: -78.0,
+    near: -160.0,
     lane: 25.0,
     green: 38.0,
     hedge: 60.5,

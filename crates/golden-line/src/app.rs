@@ -357,6 +357,10 @@ fn setup(
         alpha_mode: AlphaMode::Mask(0.35),
         perceptual_roughness: 0.95,
         cull_mode: None,
+        // Stalks are thin enough to glow a little in their own shadow, as the
+        // upstream translucency does; without it the train's shadow erases
+        // the whole foreground field.
+        emissive: LinearRgba::rgb(0.020, 0.015, 0.005),
         ..default()
     });
     let water = water_assets.add(sky::WaterMaterial::from_params(

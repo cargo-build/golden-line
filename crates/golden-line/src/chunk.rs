@@ -460,7 +460,7 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
             if opening || near_verge || d.abs() < 180.0 {
                 let level = world.terrain.water_level_at(x, z);
                 let h = world.terrain.height(x, z, true);
-                if level.map(|l| h < l + 0.3).unwrap_or(false) || d.abs() < 9.5 {
+                if level.map(|l| h < l + 0.3).unwrap_or(false) || d.abs() < 6.0 {
                     d += 1.4;
                     continue;
                 }
@@ -472,11 +472,30 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                 let bj = hash_float((x * 13.0) as i32, (z * 13.0) as i32, 43);
                 let angle =
                     hash_float((x * 5.0) as i32, (z * 5.0) as i32, 42) * std::f32::consts::PI;
-                let dir = Vec3::new(angle.cos(), 0.0, angle.sin());
+                // One atlas cell per card: the wheat stalks are row 0, the
+                // dense grass tufts row 3. Sampling across a whole row made
+                // every card a sparse strip with gaps between its neighbours.
+                let cell = (hash_float((x * 7.0) as i32, (z * 7.0) as i32, 47) * 4.0) as usize;
+                let cell = cell.min(3) as f32;
+                let inset = 0.004;
                 let (u0, v0, u1, v1, width, height) = if field.kind == 0 {
-                    (0.0, 0.5, 1.0, 0.75, 1.5, 0.9)
+                    (
+                        cell * 0.25 + inset,
+                        0.75 + inset,
+                        (cell + 1.0) * 0.25 - inset,
+                        1.0 - inset,
+                        1.9,
+                        0.95,
+                    )
                 } else {
-                    (0.0, 0.75, 1.0, 1.0, 1.25, 0.55)
+                    (
+                        cell * 0.25 + inset,
+                        0.75 + inset,
+                        (cell + 1.0) * 0.25 - inset,
+                        1.0 - inset,
+                        1.7,
+                        0.65,
+                    )
                 };
                 let height = height * (0.8 + 0.4 * bj);
                 let wheat_a = lin(0xc49a44);
@@ -492,17 +511,20 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                 };
                 let color = [color[0] * 1.15, color[1] * 1.15, color[2] * 1.15];
                 let base = Vec3::new(x, h, z);
-                let a = base - dir * (width * 0.5);
-                let b = base + dir * (width * 0.5);
-                let c = base + Vec3::Y * height + dir * (width * 0.5);
-                let d = base + Vec3::Y * height - dir * (width * 0.5);
                 let uv = [
                     Vec2::new(u0, v1),
                     Vec2::new(u1, v1),
                     Vec2::new(u1, v0),
                     Vec2::new(u0, v0),
                 ];
-                mb.quad_uv(a, b, c, d, Vec3::Y, color, uv);
+                for cross in [0.0f32, std::f32::consts::FRAC_PI_2] {
+                    let dir = Vec3::new((angle + cross).cos(), 0.0, (angle + cross).sin());
+                    let a = base - dir * (width * 0.5);
+                    let b = base + dir * (width * 0.5);
+                    let c = base + Vec3::Y * height + dir * (width * 0.5);
+                    let d = base + Vec3::Y * height - dir * (width * 0.5);
+                    mb.quad_uv(a, b, c, d, Vec3::Y, color, uv);
+                }
             }
             let wide = d.abs() > 60.0;
             d += if opening {
