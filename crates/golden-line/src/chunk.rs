@@ -910,14 +910,23 @@ fn add_bridges(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
             z = zb;
         }
         if viaduct {
-            add_viaduct(mb, world, a, b, z0, z1);
+            let level = feature.valley.as_ref().map(|v| v.level).unwrap_or(-1.0e9);
+            add_viaduct(mb, world, a, b, z0, z1, level);
         }
     }
 }
 
 /// The masonry viaduct: a continuous deck on tapered piers with semicircular
 /// arches, spandrel walls and a soffit, following the curve of the line.
-fn add_viaduct(mb: &mut MeshBuilder, world: &World, a: f32, b: f32, z0: f32, z1: f32) {
+fn add_viaduct(
+    mb: &mut MeshBuilder,
+    world: &World,
+    a: f32,
+    b: f32,
+    z0: f32,
+    z1: f32,
+    valley_level: f32,
+) {
     let terrain = &world.terrain;
     let track = &world.track;
     let stone = lin(0xd8c6a8);
@@ -959,8 +968,14 @@ fn add_viaduct(mb: &mut MeshBuilder, world: &World, a: f32, b: f32, z0: f32, z1:
             continue;
         }
         let batter = (spring - bottom) / 25.0;
-        let half_s = pier_t * 0.5 + batter;
-        let half_d = half + batter * 1.1;
+        // Every fifth pier is a buttress pier, broader and stepped, carried
+        // up past the parapet into a refuge.
+        let king = i % 5 == 2;
+        let broad = if king { 1.42 } else { 1.0 };
+        let half_s = (pier_t * 0.5 + batter) * broad;
+        let half_d = half + batter * 1.1 + if king { 0.35 } else { 0.0 };
+        let top_half_s = pier_t * 0.5 * broad;
+        let top_half_d = half + 0.1 + if king { 0.3 } else { 0.0 };
         let top = spring;
         let tone = 0.88 + hash_float(i as i32, 3, 71) * 0.22;
         let color = [
@@ -979,9 +994,118 @@ fn add_viaduct(mb: &mut MeshBuilder, world: &World, a: f32, b: f32, z0: f32, z1:
             let (s1, d1) = corners[(k + 1) % 4];
             let a0 = p(s0, d0, bottom, half_s, half_d);
             let a1 = p(s1, d1, bottom, half_s, half_d);
-            let b0 = p(s0, d0, top, pier_t * 0.5, half + 0.1);
-            let b1 = p(s1, d1, top, pier_t * 0.5, half + 0.1);
+            let b0 = p(s0, d0, top, top_half_s, top_half_d);
+            let b1 = p(s1, d1, top, top_half_s, top_half_d);
             mb.quad(a0, a1, b1, b0, color);
+        }
+
+        let point = |ss: f32, dd: f32, y: f32| {
+            let g = bay_frame(ss);
+            Vec3::new(g.x + g.sx * dd, y, g.z + g.sz * dd)
+        };
+        // Pilaster strips up both river faces give the shaft its vertical grain.
+        for side in [-1.0f32, 1.0] {
+            let strip = if king { 0.95 } else { 0.55 };
+            let proud = if king { 0.34 } else { 0.17 };
+            let db = side * (half_d + proud);
+            let dt = side * (top_half_d + proud * 0.7);
+            let fb = side * half_d;
+            let ft = side * top_half_d;
+            let sb = s - strip * 0.5;
+            let se = s + strip * 0.5;
+            let stb = s - strip * 0.4;
+            let ste = s + strip * 0.4;
+            mb.quad(
+                point(sb, db, bottom),
+                point(se, db, bottom),
+                point(ste, dt, top),
+                point(stb, dt, top),
+                color,
+            );
+            mb.quad(
+                point(sb, fb, bottom),
+                point(sb, db, bottom),
+                point(stb, dt, top),
+                point(stb, ft, top),
+                color,
+            );
+            mb.quad(
+                point(se, db, bottom),
+                point(se, fb, bottom),
+                point(ste, ft, top),
+                point(ste, dt, top),
+                color,
+            );
+            mb.quad(
+                point(stb, dt, top),
+                point(ste, dt, top),
+                point(ste, ft, top),
+                point(stb, ft, top),
+                stone_dark,
+            );
+        }
+
+        // Cutwaters on piers that stand near the valley floor: a pointed nose
+        // on each end, from the footing to just under the arch springing.
+        if ground < valley_level + 6.0 {
+            let y_top = spring - 0.45;
+            if y_top > bottom {
+                for side in [-1.0f32, 1.0] {
+                    let face = side * top_half_d;
+                    let nose = side * (top_half_d + 1.65);
+                    let left = s - top_half_s;
+                    let right = s + top_half_s;
+                    mb.quad(
+                        point(left, face, bottom),
+                        point(s, nose, bottom),
+                        point(s, nose, y_top),
+                        point(left, face, y_top),
+                        stone,
+                    );
+                    mb.quad(
+                        point(s, nose, bottom),
+                        point(right, face, bottom),
+                        point(right, face, y_top),
+                        point(s, nose, y_top),
+                        stone,
+                    );
+                    mb.triangle(
+                        point(left, face, y_top),
+                        point(right, face, y_top),
+                        point(s, nose, y_top),
+                        stone,
+                    );
+                }
+            }
+        }
+
+        // Impost course where the arch springs from the pier.
+        mb.add_box_rot(
+            point(s, 0.0, spring - 0.18),
+            Vec3::new(top_half_d + 0.22, 0.20, top_half_s + 0.22),
+            Quat::from_rotation_y(f.heading),
+            stone_dark,
+        );
+
+        // The king pier carries a refuge bay through the parapet.
+        if king {
+            let heading = f.heading;
+            for side in [-1.0f32, 1.0] {
+                let centre = point(s, side * (half + 0.92), parapet + 0.20);
+                mb.add_box_rot(
+                    centre,
+                    Vec3::new(0.45, 0.60, 1.10),
+                    Quat::from_rotation_y(heading),
+                    stone,
+                );
+                let inset = [
+                    point(s - 0.68, side * (half + 1.38), parapet - 0.22),
+                    point(s + 0.68, side * (half + 1.38), parapet - 0.22),
+                    point(s + 0.68, side * (half + 1.38), parapet + 0.58),
+                    point(s - 0.68, side * (half + 1.38), parapet + 0.58),
+                ];
+                mb.quad(inset[0], inset[1], inset[2], inset[3], stone_soot);
+            }
         }
     }
 
@@ -1092,6 +1216,45 @@ fn add_viaduct(mb: &mut MeshBuilder, world: &World, a: f32, b: f32, z0: f32, z1:
                 pb(side * half, parapet),
                 stone_dark,
             );
+            // Corbelled course under the parapet, then its individual blocks.
+            let course_out = side * (half + 0.58);
+            mb.quad(
+                pa(side * half, parapet - 0.34),
+                pa(course_out, parapet - 0.34),
+                pb(course_out, parapet - 0.34),
+                pb(side * half, parapet - 0.34),
+                stone_dark,
+            );
+            mb.quad(
+                pa(course_out, parapet - 0.34),
+                pa(course_out, parapet - 0.04),
+                pb(course_out, parapet - 0.04),
+                pb(course_out, parapet - 0.34),
+                stone,
+            );
+            mb.quad(
+                pa(side * half, parapet - 0.04),
+                pa(course_out, parapet - 0.04),
+                pb(course_out, parapet - 0.04),
+                pb(side * half, parapet - 0.04),
+                stone_dark,
+            );
+            let corbels = 4;
+            for k in 0..corbels {
+                let zc = z + (k as f32 + 0.5) * (zb - z) / corbels as f32;
+                let fc = bay_frame(track.s_of_z_at(zc));
+                let centre = Vec3::new(
+                    fc.x + fc.sx * side * (half + 0.42),
+                    fc.y + parapet - 0.42,
+                    fc.z + fc.sz * side * (half + 0.42),
+                );
+                mb.add_box_rot(
+                    centre,
+                    Vec3::new(0.26, 0.28, 0.22),
+                    Quat::from_rotation_y(fc.heading),
+                    stone_dark,
+                );
+            }
         }
         z = zb;
     }

@@ -152,10 +152,18 @@ pub fn prepare(mode: CameraMode, world: &World, ride: &mut Ride, state: &mut Sho
                 // Across the valley and a little down the line: the whole span
                 // stands side-on against the haze, as in the reference still.
                 let target = Vec3::new(world.track.x_at(mid), floor + (deck - floor) * 0.68, mid);
-                let x = world.track.x_at(mid) - 320.0;
-                let zc = mid - 125.0;
+                // The release shot is wide; a close variant is available for
+                // inspecting the masonry without moving the real camera.
+                let close = std::env::var_os("GOLDEN_LINE_BRIDGE_CLOSE").is_some();
+                let (lateral, down_line, rise) = if close {
+                    (120.0, -42.0, 16.0)
+                } else {
+                    (320.0, -125.0, 34.0)
+                };
+                let x = world.track.x_at(mid) - lateral;
+                let zc = mid + down_line;
                 let ground = world.terrain.height(x, zc, false);
-                let position = Vec3::new(x, (floor + 34.0).max(ground + 9.0), zc);
+                let position = Vec3::new(x, (floor + rise).max(ground + 8.0), zc);
                 let dist = position.distance(target);
                 let hfov = 2.0 * ((b - a) * 0.68 / dist.max(1.0)).atan();
                 let fov = clamp(
