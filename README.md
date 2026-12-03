@@ -4,10 +4,11 @@ A native Rust/Bevy rewrite of the [Golden Line][upstream] endless steam-train
 ride: a deterministic procedural railway through wheat fields, villages, a
 viaduct and a tunnel, seen through five cinematic cameras.
 
-The upstream Three.js original is MIT-licensed. This port generates the whole
-world in code — there are no runtime image, model or audio files. Terrain,
-track, towns, vegetation, sky, steam and the ambient loop are built from
-primitives and synthesised at startup from the same seed.
+The upstream Three.js original is MIT-licensed. This port generates the
+deterministic world — terrain, track, towns, vegetation, sky and steam — in
+code from the same seed. The exact upstream textures, audio and train models
+are kept under `assets/` and loaded relative to the executable: `../../assets`
+from `target/<profile>/`, or `assets/` beside an installed binary.
 
 [upstream]: https://github.com/starknightt/golden-line
 
@@ -44,7 +45,11 @@ GOLDEN_LINE_SHOT=/absolute/frame.png GOLDEN_LINE_MODE=drone just run
 
 The application saves one frame after the opening seconds, then exits.
 `GOLDEN_LINE_MODE` accepts `drone`, `trackside`, `bridge`, `interior`, `tunnel`
-and `cab`.
+and `cab`. `GOLDEN_LINE_PHOTO=1` hides the HUD, `GOLDEN_LINE_TOD=<0..1>` picks
+the time of day, `GOLDEN_LINE_CAPTURE_AFTER=<seconds>` changes the delay, and
+`GOLDEN_LINE_BRIDGE_CLOSE=1` places the bridge camera nearer the masonry. Runs
+use the Intel Vulkan device headless when the NVIDIA driver is held by another
+job.
 
 ## Tests
 
@@ -54,10 +59,19 @@ point, and terrain heights and field colours around the lake.
 
 ## Scope
 
-This is a structural port, not a pixel-identical one. Known gaps: no GPU grass
-or impostor vegetation, no planar water reflection, no volumetric clouds and no
-cast shadows; the steam plume and audio are simplified. The world model,
-motion, cameras, time of day and HUD follow upstream.
+This is a structural port, not a pixel-identical one. The world model, motion,
+cameras, time of day and HUD follow upstream. Vegetation mixes layered near
+crowns with distant cards; the wheat is carded and coarse within a few metres
+of the lens. Water mirrors the sky gradient rather than the scene; the steam
+plume and ambient audio are simplified. The viaduct has arches, corbels,
+buttress refuges and cutwaters, but not every upstream masonry course.
+
+## Assets and license
+
+The upstream Three.js original and its generated assets are MIT-licensed,
+Copyright (c) 2026 Prasenjit (StarKnightt). The Rust/Bevy port is MIT-licensed
+as well; see [LICENSE](LICENSE). Borrowed files keep their upstream form under
+`assets/`.
 
 ## Documentation
 

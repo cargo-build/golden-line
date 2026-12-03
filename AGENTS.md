@@ -7,7 +7,7 @@ structural port with simplified vegetation, water, steam and audio; it is not a
 pixel-identical reproduction.
 
 **Stack:** Rust 2024, Bevy 0.20 (`wav` feature only), a single binary crate and
-no runtime assets.
+an `assets/` tree of the exact upstream textures, audio and train models.
 
 **Read first:** [README](README.md) for build, configuration and run, and
 the [documentation](doc/README.md).
