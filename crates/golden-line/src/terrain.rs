@@ -178,6 +178,12 @@ pub struct LineState {
 #[derive(Clone, Copy, Debug)]
 pub struct GroundColor {
     pub color: [f32; 3],
+    /// How much of the ground is grass, standing crop, woodland floor and rock.
+    pub weights: [f32; 4],
+    /// The railway's cinders, wet shore and road over it.
+    pub extra: [f32; 3],
+    /// How plainly the field's drill rows show, and which way they run (0 or 1).
+    pub field: [f32; 2],
 }
 
 pub struct Terrain {
@@ -936,33 +942,57 @@ impl Terrain {
             fld.kind
         };
         let far_open = smoothstep(900.0, 600.0, ad);
-        let rows = match kind {
+        // Stubble shows its rows plainly, plough furrows nearly as much, standing wheat only faintly.
+        let mut rows = match kind {
             2 => 1.0,
             3 => 0.9,
             0 => 0.3,
             5 => 0.55,
             _ => 0.0,
         };
+        let (mut grass, mut wheat, mut forest_floor, mut rock_cover) = (0.0f32, 0.0, 0.0, 0.0);
+        let (mut cinder_cover, mut shore, mut road_cover) = (0.0f32, 0.0, 0.0);
 
         let mut c = match kind {
             0 => {
                 let t = (fld.tint - 0.5).abs() * 1.6;
+                wheat = 1.0;
                 mix3(wheat_a, if fld.tint > 0.5 { wheat_b } else { wheat_c }, t)
             }
-            1 => mix3(pasture, pasture_b, fld.tint),
-            2 => mix3(stubble, dry, fld.tint * 0.6),
+            1 => {
+                grass = 1.0;
+                mix3(pasture, pasture_b, fld.tint)
+            }
+            2 => {
+                wheat = 0.25;
+                grass = 0.25;
+                mix3(stubble, dry, fld.tint * 0.6)
+            }
             3 => mix3(plough, soil, fld.tint * 0.7),
-            5 => mix3(beet, beet_b, fld.tint),
-            _ => mix3(meadow, dry, fld.tint),
+            5 => {
+                grass = 1.0;
+                mix3(beet, beet_b, fld.tint)
+            }
+            _ => {
+                grass = 0.9;
+                mix3(meadow, dry, fld.tint)
+            }
         };
 
+        // Field margins and cart tracks.
         let margin = smoothstep(3.4, 1.4, fld.edge) * far_open;
         if margin > 0.0 {
+            rows *= 1.0 - margin;
             let edge_col = if fld.track { track_col } else { verge };
             c = mix3(c, edge_col, margin);
-            if fld.track {}
+            wheat *= 1.0 - margin;
+            grass = lerp(grass, if fld.track { 0.0 } else { 1.0 }, margin);
+            if fld.track {
+                road_cover = margin * 0.8;
+            }
         }
 
+        // Outside the farmed belt the country turns to rough grass and heath.
         let wild = (1.0 - far_open)
             .max(smoothstep(0.16, 0.3, slope))
             .max(biome.tunnel)
@@ -970,6 +1000,9 @@ impl Terrain {
         if wild > 0.0 {
             let tmp = mix3(meadow, heath, saturate(0.5 + n1));
             c = mix3(c, tmp, wild);
+            wheat *= 1.0 - wild;
+            grass = lerp(grass, 0.8, wild);
+            rows *= 1.0 - wild;
         }
 
         let mut line_d = ad;
@@ -992,14 +1025,23 @@ impl Terrain {
         if verge_w > 0.0 {
             let tmp = mix3(verge, dry, saturate(0.55 + n2 * 0.8));
             c = mix3(c, tmp, verge_w);
+            wheat *= 1.0 - verge_w;
+            grass = lerp(grass, 1.0, verge_w);
+            road_cover *= 1.0 - verge_w;
+            rows *= 1.0 - verge_w;
         }
 
         let forest_w = self.forest_at(x, z, h, slope, d, biome);
         if forest_w > 0.05 {
             let k = smoothstep(0.15, 0.6, forest_w) * smoothstep(7.0, 11.0, line_d);
             let mut tmp = mix3(forest, forest_moss, saturate(0.5 + n2));
+            // Distant woodland is painted as canopy, because the individual trees thin out.
             tmp = mix3(tmp, far_forest, smoothstep(350.0, 800.0, ad));
             c = mix3(c, tmp, k);
+            forest_floor = k;
+            wheat *= 1.0 - k;
+            grass *= 1.0 - k * 0.65;
+            rows *= 1.0 - k;
         }
 
         let rocky = smoothstep(0.62, 0.95, slope + 0.1 * n1)
@@ -1011,20 +1053,11 @@ impl Terrain {
                 saturate(0.5 + self.noise.noise2(x / 21.0, h / 6.0)),
             );
             c = mix3(c, tmp, rocky);
-        }
-
-        let far_tint = smoothstep(520.0, 1250.0, ad);
-        if far_tint > 0.0 {
-            c = mix3(c, far_forest, far_tint * 0.72);
-        }
-        // Crop rows, faintly, so a field has grain even before the cover.
-        if rows > 0.02 && far_open > 0.1 {
-            let u = x * 0.973_730_9 - z * 0.227_977_98;
-            let v = x * 0.227_977_98 + z * 0.973_730_9;
-            let drill = if fld.row > 0.5 { u } else { v } / 0.55;
-            let stripe = 0.5 + 0.5 * (drill * std::f32::consts::TAU).sin();
-            let k = rows * far_open * 0.16 * stripe;
-            c = mix3(c, [c[0] * 0.72, c[1] * 0.72, c[2] * 0.72], k);
+            rock_cover = rocky;
+            grass *= 1.0 - rocky;
+            wheat *= 1.0 - rocky;
+            forest_floor *= 1.0 - rocky * 0.7;
+            rows *= 1.0 - rocky;
         }
 
         if let Some((k, plan)) = self.town_influence(x, z) {
@@ -1034,6 +1067,10 @@ impl Terrain {
                 smoothstep(-0.15, 0.35, self.noise.noise2(x / 14.0, z / 14.0)),
             );
             c = mix3(c, tmp, k);
+            wheat *= 1.0 - k;
+            forest_floor *= 1.0 - k;
+            grass = lerp(grass, 0.7, k);
+            rows *= 1.0 - k;
             let mut road_in = 0.0f32;
             for s in &plan.streets {
                 if z > s.z0 && z < s.z1 {
@@ -1055,12 +1092,15 @@ impl Terrain {
             }
             if road_in > 0.0 {
                 c = mix3(c, road, road_in);
+                road_cover = road_cover.max(road_in);
+                grass *= 1.0 - road_in;
             }
         }
 
         if let Some(level) = self.water_level_at(x, z) {
             let wet = smoothstep(level + 1.9, level + 0.35, h);
             if wet > 0.0 {
+                // Sedge and reed litter above the water line, bare silt below it.
                 let mut tmp = mix3(sedge, reed_bed, saturate(0.5 + n2 * 1.4));
                 tmp = mix3(
                     tmp,
@@ -1069,17 +1109,41 @@ impl Terrain {
                 );
                 tmp = mix3(tmp, mud, smoothstep(level + 0.12, level - 1.6, h));
                 c = mix3(c, tmp, wet);
+                shore = wet;
+                grass *= 1.0 - wet;
+                wheat *= 1.0 - wet;
+                forest_floor *= 1.0 - wet;
+                rows *= 1.0 - wet;
             }
         }
 
+        // Cinders and spilled ballast right beside the track.
         let cinder_w = smoothstep(4.7, 3.25, line_d + n2 * 0.75);
         if cinder_w > 0.0 {
             c = mix3(c, cinder, cinder_w);
+            cinder_cover = cinder_w;
+            grass *= 1.0 - cinder_w;
+            wheat *= 1.0 - cinder_w;
+            rows *= 1.0 - cinder_w;
         }
 
+        // Patchy sun-bleached and damp areas keep big surfaces from reading as one flat tone.
         let shade = 1.0 + 0.13 * n1 + 0.07 * n2 + 0.08 * self.noise.noise2(x / 170.0, z / 170.0);
+        // The headland: round the edge of a field the drill has turned and run the other way.
+        let direction = if fld.id > 0 || fld.id < -3 {
+            if fld.edge < 10.0 {
+                1.0 - fld.row
+            } else {
+                fld.row
+            }
+        } else {
+            fld.row
+        };
         GroundColor {
             color: [c[0] * shade, c[1] * shade, c[2] * shade],
+            weights: [grass, wheat, forest_floor, rock_cover],
+            extra: [cinder_cover, shore, road_cover],
+            field: [rows, direction],
         }
     }
 }

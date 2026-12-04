@@ -4,17 +4,19 @@
 //! The geometry is generated on a worker thread. Heights and colours come from
 //! the shared deterministic world, so every rebuild is identical.
 
+use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
-use bevy::render::mesh::Mesh;
+use bevy::render::mesh::{Indices, Mesh, PrimitiveTopology, VertexAttributeValues};
 
 use crate::config::{
     CHUNK_LEN, OPENING_STRETCH, POLE_SPACING, PORTAL_HALF_W, RAIL_CENTRE, RAIL_HEAD_W,
     TERRAIN_HALF_W, TUNNEL_HALF_W, TUNNEL_SPRING,
 };
-use crate::core::{hash_float, lin, smoothstep};
+use crate::core::{clamp, hash_float, lerp, lin, smoothstep};
+use crate::grass::{GROUND_COLS, GROUND_HALF_D, GROUND_ROW_STEP};
 use crate::layout::SegmentType;
 use crate::mesh::MeshBuilder;
-use crate::terrain::Terrain;
+use crate::terrain::{Biome, Terrain};
 use crate::world::World;
 
 const ROW_STEP: f32 = 2.5;
@@ -53,10 +55,177 @@ fn columns() -> &'static [f32] {
 
 pub struct ChunkData {
     pub z0: f32,
+    /// The land, under the ground material; everything else static is `opaque`.
+    pub terrain: Mesh,
     pub opaque: Mesh,
     pub leaves: Option<Mesh>,
     pub grass: Option<Mesh>,
     pub water: Option<Mesh>,
+    pub ground: std::sync::Arc<GroundGrid>,
+}
+
+/// Height, crop masks, field and albedo on a regular strip along the line,
+/// read by the crop's placement: 1 m across, one row every 2.5 m.
+pub struct GroundGrid {
+    pub z0: f32,
+    /// Line centre at each row.
+    pub row_x: Vec<f32>,
+    /// Per texel: height, wheat share, grass share, field kind + tint, then
+    /// the terrain's own albedo, so a clump melts into the ground under it.
+    pub data: Vec<[f32; 8]>,
+}
+
+pub struct GroundCell {
+    pub lateral: f32,
+    pub ground: f32,
+    pub wheat: f32,
+    pub grass: f32,
+    pub kind: u8,
+    pub tint: f32,
+    /// How bare the rock is here.
+    pub bare: f32,
+    pub albedo: [f32; 3],
+}
+
+/// The ground material at a point: colour, cover and field, darkened under
+/// dense woods so a distant hillside reads as forest, not as the field
+/// colour showing between tree cards.
+fn ground_material(
+    world: &World,
+    x: f32,
+    z: f32,
+    h: f32,
+    ny: f32,
+    d: f32,
+    biome: Biome,
+) -> crate::terrain::GroundColor {
+    let terrain = &world.terrain;
+    let ny = ny.max(0.05);
+    let mut ground = terrain.material_at(x, z, h, ny, d, biome);
+    if d.abs() > 14.0 {
+        let slope = (1.0 - ny * ny).max(0.0).sqrt() / ny;
+        let f = terrain.forest_at(x, z, h, slope, d, biome);
+        let k = (f * 0.5).min(0.55);
+        let dark = lin(0x26351a);
+        for c in 0..3 {
+            ground.color[c] = ground.color[c] * (1.0 - k) + dark[c] * k;
+        }
+    }
+    ground
+}
+
+impl GroundGrid {
+    pub fn lookup(&self, x: f32, z: f32) -> Option<GroundCell> {
+        let rows = self.row_x.len() - 1;
+        let row = clamp((z - self.z0) / GROUND_ROW_STEP, 0.0, rows as f32 - 1e-3);
+        let r0 = row.floor() as usize;
+        let fr = row - r0 as f32;
+        let line_x = lerp(self.row_x[r0], self.row_x[r0 + 1], fr);
+        let lateral = x - line_x;
+        let col = clamp(
+            lateral + GROUND_HALF_D,
+            0.0,
+            GROUND_COLS as f32 - 1.0 - 1e-3,
+        );
+        let c0 = col.floor() as usize;
+        let fc = col - c0 as f32;
+        let at = |r: usize, c: usize| self.data[r * GROUND_COLS + c];
+        let (a, b, c, d) = (
+            at(r0, c0),
+            at(r0, c0 + 1),
+            at(r0 + 1, c0),
+            at(r0 + 1, c0 + 1),
+        );
+        let bilinear = |k: usize| lerp(lerp(a[k], b[k], fc), lerp(c[k], d[k], fc), fr);
+        let kind_tint = if fr > 0.5 { c[3] } else { a[3] };
+        // The masks ignore steepness, so read it from the heights: bare rock stays bare.
+        let slope = ((b[0] - a[0] + d[0] - c[0]) * 0.5).hypot((c[0] - a[0] + d[0] - b[0]) * 0.2);
+        Some(GroundCell {
+            lateral,
+            ground: bilinear(0),
+            wheat: bilinear(1),
+            grass: bilinear(2),
+            kind: kind_tint as u8,
+            tint: kind_tint - kind_tint.floor(),
+            bare: smoothstep(0.52, 0.8, slope),
+            albedo: [bilinear(4), bilinear(5), bilinear(6)],
+        })
+    }
+}
+
+fn build_ground(world: &World, z0: f32, horizon: &Horizon) -> GroundGrid {
+    let terrain = &world.terrain;
+    let track = &world.track;
+    let rows = (CHUNK_LEN / GROUND_ROW_STEP) as usize + 1;
+    let cols = GROUND_COLS;
+    // Heights first, with one ghost row each side, so every sample gets its slope.
+    let mut heights = vec![0.0f32; cols * (rows + 2)];
+    for j in -1..=rows as i32 {
+        let z = z0 + j as f32 * GROUND_ROW_STEP;
+        let cx = track.x_at(z);
+        for (i, slot) in heights[((j + 1) as usize) * cols..((j + 2) as usize) * cols]
+            .iter_mut()
+            .enumerate()
+        {
+            *slot = terrain.height(cx - GROUND_HALF_D + i as f32, z, true);
+        }
+    }
+    let columns = columns();
+    let mut data = Vec::with_capacity(rows * cols);
+    let mut row_x = Vec::with_capacity(rows);
+    for j in 0..rows {
+        let z = z0 + j as f32 * GROUND_ROW_STEP;
+        let cx = track.x_at(z);
+        row_x.push(cx);
+        // Rows follow the curving line, so take the sideways drift back out.
+        let drift = track.x_at(z + 0.5) - track.x_at(z - 0.5);
+        let biome = terrain.biome_at(z);
+        let state = terrain.line_state_at(z);
+        for i in 0..cols {
+            let d = -GROUND_HALF_D + i as f32;
+            let x = cx + d;
+            let row = (j + 1) * cols;
+            let h = heights[row + i];
+            let il = i.saturating_sub(1);
+            let ir = (i + 1).min(cols - 1);
+            let gx = (heights[row + ir] - heights[row + il]) / (ir - il) as f32;
+            let gz = (heights[row + cols + i] - heights[row - cols + i]) / (2.0 * GROUND_ROW_STEP)
+                - gx * drift;
+            let slope = (gx * gx + gz * gz).sqrt();
+            let ny = 1.0 / (1.0 + slope * slope).sqrt();
+            let ground = ground_material(world, x, z, h, ny, d, biome);
+            let forest = terrain.forest_at(x, z, h, slope, d, biome);
+            let fld = terrain.field_at(x, z);
+            let (mut wheat, mut grass) = (ground.weights[1], ground.weights[0]);
+            if terrain
+                .water_level_at(x, z)
+                .map(|level| h < level + 0.3)
+                .unwrap_or(false)
+            {
+                wheat = 0.0;
+                grass = 0.0;
+            }
+            if d.abs() < 3.4 && !state.tunnel && !state.bridge {
+                wheat = 0.0;
+                grass = 0.0;
+            }
+            // Thin ground cover survives under trees and on roads; tall crops do not.
+            let road = ground.extra[2];
+            grass = grass.max(forest * 0.22) * (1.0 - road);
+            wheat *= (1.0 - road) * (1.0 - smoothstep(0.1, 0.45, forest));
+            data.push([
+                h,
+                wheat,
+                grass,
+                fld.kind as f32 + fld.tint.min(0.99),
+                ground.color[0],
+                ground.color[1],
+                ground.color[2],
+                horizon.at(columns, d, z),
+            ]);
+        }
+    }
+    GroundGrid { z0, row_x, data }
 }
 
 #[derive(Clone, Copy)]
@@ -73,11 +242,12 @@ pub fn build(world: &World, z0: f32) -> ChunkData {
     let mut grass = MeshBuilder::with_capacity(24_000);
     let mut water = MeshBuilder::with_capacity(600);
 
-    add_terrain(&mut opaque, world, z0, z1);
+    let (terrain, horizon) = build_terrain(world, z0, z1);
     add_track(&mut opaque, world, z0, z1);
     add_lineside(&mut opaque, world, z0, z1);
     add_trees(&mut opaque, &mut leaves, world, z0, z1);
     add_cover(&mut grass, world, z0, z1);
+    let ground = std::sync::Arc::new(build_ground(world, z0, &horizon));
     add_bridges(&mut opaque, world, z0, z1);
     add_tunnels(&mut opaque, world, z0, z1);
     add_towns(&mut opaque, world, z0, z1);
@@ -89,6 +259,7 @@ pub fn build(world: &World, z0: f32) -> ChunkData {
 
     ChunkData {
         z0,
+        terrain,
         opaque: opaque.build(),
         leaves: if leaves.is_empty() {
             None
@@ -105,6 +276,7 @@ pub fn build(world: &World, z0: f32) -> ChunkData {
         } else {
             Some(water.build())
         },
+        ground,
     }
 }
 
@@ -156,19 +328,77 @@ fn rows_for(terrain: &Terrain, layout: &crate::layout::Layout, z0: f32, z1: f32)
 }
 
 #[allow(clippy::needless_range_loop)]
-fn add_terrain(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
+/// Distances in metres at which the skyline toward the sun is sampled.
+const HORIZON_STEPS: [f32; 15] = [
+    7.0, 14.0, 24.0, 36.0, 52.0, 72.0, 98.0, 130.0, 170.0, 220.0, 285.0, 365.0, 465.0, 590.0, 740.0,
+];
+const SUN_X: f32 = 0.615_661_5;
+const SUN_Z: f32 = 0.788_010_8;
+
+/// The tangent of the skyline toward the sun at each terrain vertex, baked
+/// from the bare land. The shaders compare it with the sun's own tangent, so
+/// a distant ridge throws a shadow kilometres long that grows as the sun sets.
+#[derive(Default)]
+struct Horizon {
+    /// Row positions.
+    rows: Vec<f32>,
+    /// One value per row and column.
+    values: Vec<f32>,
+}
+
+impl Horizon {
+    fn at(&self, columns: &[f32], d: f32, z: f32) -> f32 {
+        let nc = columns.len();
+        if self.rows.len() < 2 {
+            return -0.2;
+        }
+        let last = |list: &[f32], v: f32| {
+            let (mut lo, mut hi) = (0usize, list.len() - 1);
+            while hi - lo > 1 {
+                let m = (lo + hi) >> 1;
+                if list[m] <= v {
+                    lo = m;
+                } else {
+                    hi = m;
+                }
+            }
+            lo
+        };
+        let j = last(&self.rows, z).min(self.rows.len() - 2);
+        let i = last(columns, d).min(nc - 2);
+        let u = ((d - columns[i]) / (columns[i + 1] - columns[i])).clamp(0.0, 1.0);
+        let v = ((z - self.rows[j]) / (self.rows[j + 1] - self.rows[j])).clamp(0.0, 1.0);
+        let at = |r: usize, c: usize| self.values[r * nc + c];
+        lerp(
+            lerp(at(j, i), at(j, i + 1), u),
+            lerp(at(j + 1, i), at(j + 1, i + 1), u),
+            v,
+        )
+    }
+}
+
+/// The land of one chunk under the ground material. Each vertex carries its
+/// albedo, cover, field and baked horizon through the mesh's fixed attribute
+/// slots: `color` is the albedo and the cinders, `tangent` the cover, `uv`
+/// the drill rows and the horizon, `uv_b` the shore and the road.
+fn build_terrain(world: &World, z0: f32, z1: f32) -> (Mesh, Horizon) {
     let terrain = &world.terrain;
     let rows = rows_for(terrain, &world.layout, z0, z1);
+    let columns = columns();
+    let nc = columns.len();
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
     if rows.len() < 2 {
-        return;
+        return (mesh, Horizon::default());
     }
     // Ghost rows keep normals continuous across chunk borders.
-    let mut all = Vec::with_capacity(rows.len() + 2);
-    all.push(Row {
+    let mut all = vec![Row {
         z: z0 - ROW_STEP,
         sample: z0 - ROW_STEP,
         portal_pair: false,
-    });
+    }];
     all.extend_from_slice(&rows);
     all.push(Row {
         z: z1 + ROW_STEP,
@@ -176,20 +406,14 @@ fn add_terrain(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
         portal_pair: false,
     });
 
-    let columns = columns();
-    let nc = columns.len();
     let mut positions = vec![Vec3::ZERO; all.len() * nc];
-    let mut heights = vec![0.0f32; all.len() * nc];
     for (j, row) in all.iter().enumerate() {
         let cx = world.track.x_at(row.z);
         for (i, d) in columns.iter().enumerate() {
             let x = cx + d;
-            let h = terrain.height(x, row.sample, true);
-            heights[j * nc + i] = h;
-            positions[j * nc + i] = Vec3::new(x, h, row.z);
+            positions[j * nc + i] = Vec3::new(x, terrain.height(x, row.sample, true), row.z);
         }
     }
-
     let mut normals = vec![Vec3::Y; all.len() * nc];
     for j in 1..all.len() - 1 {
         let jm = if all[j].portal_pair { j } else { j - 1 };
@@ -203,79 +427,126 @@ fn add_terrain(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
             normals[j * nc + i] = if n.y < 0.0 { -n } else { n };
         }
     }
-    let mut colors = vec![[0.0f32; 3]; all.len() * nc];
-    for j in 0..all.len() {
-        let biome = terrain.biome_at(all[j].z);
-        for i in 0..nc {
-            let v = j * nc + i;
-            let p = positions[v];
-            let ny = normals[v].y.max(0.05);
-            let mut color = terrain
-                .material_at(p.x, all[j].z, p.y, ny, columns[i], biome)
-                .color;
-            // Darken the ground under dense woods so a distant hillside reads
-            // as forest, not as the field colour showing between tree cards.
-            if columns[i].abs() > 14.0 {
-                let slope = (1.0 - ny * ny).max(0.0).sqrt() / ny;
-                let f = terrain.forest_at(p.x, all[j].z, p.y, slope, columns[i], biome);
-                let k = (f * 0.5).min(0.55);
-                let dark = lin(0x26351a);
-                for c in 0..3 {
-                    color[c] = color[c] * (1.0 - k) + dark[c] * k;
+
+    // The skyline, sampled on every fourth row and second column, then spread
+    // between: it changes slowly, and each sample is a walk over the bare land.
+    const LAT: usize = 4;
+    const LON: usize = 2;
+    let nr = rows.len();
+    let mut lat_rows: Vec<usize> = (0..nr).step_by(LAT).collect();
+    if lat_rows.last() != Some(&(nr - 1)) {
+        lat_rows.push(nr - 1);
+    }
+    let mut lines: Vec<(usize, Vec<f32>)> = Vec::with_capacity(lat_rows.len());
+    for &j in &lat_rows {
+        let p = &positions[(j + 1) * nc..];
+        let mut line = vec![0.0f32; nc];
+        let mut lattice: Vec<usize> = (0..nc).step_by(LON).collect();
+        if lattice.last() != Some(&(nc - 1)) {
+            lattice.push(nc - 1);
+        }
+        for (k, &ci) in lattice.iter().enumerate() {
+            let mut best = -0.2f32;
+            for step in HORIZON_STEPS {
+                let far =
+                    terrain.natural_raw(p[ci].x + SUN_X * step, p[ci].z + SUN_Z * step, false);
+                best = best.max((far - p[ci].y - 2.2) / step);
+            }
+            line[ci] = best;
+            if let Some(&previous) = lattice.get(k.wrapping_sub(1)).filter(|_| k > 0) {
+                for between in previous + 1..ci {
+                    line[between] = lerp(
+                        line[previous],
+                        best,
+                        (between - previous) as f32 / (ci - previous) as f32,
+                    );
                 }
             }
-            // Far country takes the blue-grey of the air rather than the warm
-            // field colour, so the geometric ridges sit under the painted ones.
-            let ad = columns[i].abs();
-            if ad > 700.0 {
-                let k = ((ad - 700.0) / 1500.0).clamp(0.0, 1.0) * 0.55;
-                let air = [0.38f32, 0.42, 0.50];
-                for c in 0..3 {
-                    color[c] = color[c] * (1.0 - k) + air[c] * k;
-                }
+        }
+        lines.push((j, line));
+    }
+    let mut horizon_values = vec![0.0f32; nr * nc];
+    for window in lines.windows(2) {
+        let (j0, l0) = &window[0];
+        let (j1, l1) = &window[1];
+        for j in *j0..=*j1 {
+            let t = (j - j0) as f32 / (j1 - j0).max(1) as f32;
+            for i in 0..nc {
+                horizon_values[j * nc + i] = lerp(l0[i], l1[i], t);
             }
-            colors[v] = color;
         }
     }
 
-    for j in 0..rows.len() - 1 {
-        let gj = j + 1;
+    let count = nr * nc;
+    let mut colors = Vec::with_capacity(count);
+    let mut tangents = Vec::with_capacity(count);
+    let mut uvs = Vec::with_capacity(count);
+    let mut uv_bs = Vec::with_capacity(count);
+    let mut out_positions = Vec::with_capacity(count);
+    let mut out_normals = Vec::with_capacity(count);
+    for (j, row) in rows.iter().enumerate() {
+        let biome = terrain.biome_at(row.z);
+        for i in 0..nc {
+            let v = (j + 1) * nc + i;
+            let p = positions[v];
+            let ny = normals[v].y;
+            out_positions.push(Vec3::new(p.x, p.y, p.z - z0));
+            out_normals.push(normals[v]);
+            let ground = ground_material(world, p.x, row.z, p.y, ny, columns[i], biome);
+            colors.push([
+                ground.color[0],
+                ground.color[1],
+                ground.color[2],
+                ground.extra[0],
+            ]);
+            tangents.push(ground.weights);
+            uvs.push([
+                ground.field[0] + 2.0 * ground.field[1],
+                horizon_values[j * nc + i],
+            ]);
+            uv_bs.push([ground.extra[1], ground.extra[2]]);
+        }
+    }
+
+    let mut indices = Vec::with_capacity((nr - 1) * (nc - 1) * 6);
+    for j in 0..nr - 1 {
         let face = rows[j + 1].portal_pair;
         for i in 0..nc - 1 {
             if face && columns[i] > -PORTAL_HALF_W - 0.01 && columns[i + 1] < PORTAL_HALF_W + 0.01 {
                 continue;
             }
-            let idx = [
-                gj * nc + i,
-                (gj + 1) * nc + i,
-                (gj + 1) * nc + i + 1,
-                gj * nc + i + 1,
-            ];
-            let p = [
-                positions[idx[0]],
-                positions[idx[1]],
-                positions[idx[2]],
-                positions[idx[3]],
-            ];
-            let n = [
-                normals[idx[0]],
-                normals[idx[1]],
-                normals[idx[2]],
-                normals[idx[3]],
-            ];
-            mb.quad4(
-                p[0],
-                p[1],
-                p[2],
-                p[3],
-                n[0],
-                n[1],
-                n[2],
-                n[3],
-                colors[idx[0]],
-            );
+            let a = (j * nc + i) as u32;
+            let (near, far, next) = (a, a + nc as u32, a + 1);
+            indices.extend_from_slice(&[near, far, far + 1, near, far + 1, next]);
         }
     }
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        VertexAttributeValues::Float32x3(out_positions.iter().map(Vec3::to_array).collect()),
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_NORMAL,
+        VertexAttributeValues::Float32x3(out_normals.iter().map(Vec3::to_array).collect()),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, VertexAttributeValues::Float32x2(uvs));
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_UV_1,
+        VertexAttributeValues::Float32x2(uv_bs),
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_TANGENT,
+        VertexAttributeValues::Float32x4(tangents),
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_COLOR,
+        VertexAttributeValues::Float32x4(colors),
+    );
+    mesh.insert_indices(Indices::U32(indices));
+    let horizon = Horizon {
+        rows: rows.iter().map(|row| row.z).collect(),
+        values: horizon_values,
+    };
+    (mesh, horizon)
 }
 
 fn add_track(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
@@ -613,54 +884,41 @@ fn add_tree_far(
     }
 }
 
+/// Where the instanced rings end, crossed strips of standing crop take over:
+/// quarter cells of the atlas's wheat and grass cards, to the horizon of the
+/// ground strip.
+const FAR_COVER_FROM: f32 = 150.0;
+
 fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
     let mut z = z0;
     while z < z1 {
-        let mut d = -190.0;
+        let mut d = -190.0f32;
         while d < 190.0 {
-            let x = world.track.x_at(z) + d;
-            let field = world.terrain.field_at(x, z);
-            let opening = z > OPENING_STRETCH.z0 && z < OPENING_STRETCH.z1;
-            let near_verge = d.abs() < 20.0;
-            if opening || near_verge || d.abs() < 180.0 {
+            if d.abs() >= FAR_COVER_FROM {
+                let x = world.track.x_at(z) + d;
+                let field = world.terrain.field_at(x, z);
                 let level = world.terrain.water_level_at(x, z);
                 let h = world.terrain.height(x, z, true);
-                if level.map(|l| h < l + 0.3).unwrap_or(false) || d.abs() < 6.0 {
-                    d += 1.4;
+                if level.map(|l| h < l + 0.3).unwrap_or(false) {
+                    d += 3.2;
                     continue;
                 }
                 let jitter = hash_float((x * 11.0) as i32, (z * 11.0) as i32, 41);
-                if jitter < 0.06 {
-                    d += 1.4;
+                if jitter < 0.08 {
+                    d += 3.2;
                     continue;
                 }
                 let bj = hash_float((x * 13.0) as i32, (z * 13.0) as i32, 43);
                 let angle =
                     hash_float((x * 5.0) as i32, (z * 5.0) as i32, 42) * std::f32::consts::PI;
-                // One atlas cell per card: the wheat stalks are row 0, the
-                // dense grass tufts row 3. Sampling across a whole row made
-                // every card a sparse strip with gaps between its neighbours.
+                // The wheat strip is the atlas's third row, the grass strip its fourth.
                 let cell = (hash_float((x * 7.0) as i32, (z * 7.0) as i32, 47) * 4.0) as usize;
                 let cell = cell.min(3) as f32;
                 let inset = 0.004;
-                let (u0, v0, u1, v1, width, height) = if field.kind == 0 {
-                    (
-                        cell * 0.25 + inset,
-                        0.75 + inset,
-                        (cell + 1.0) * 0.25 - inset,
-                        1.0 - inset,
-                        1.9,
-                        0.95,
-                    )
-                } else {
-                    (
-                        cell * 0.25 + inset,
-                        0.75 + inset,
-                        (cell + 1.0) * 0.25 - inset,
-                        1.0 - inset,
-                        1.7,
-                        0.65,
-                    )
+                let (v0, v1, width, height) = match field.kind {
+                    0 => (0.5 + inset, 0.75 - inset, 2.8, 1.2),
+                    2 => (0.5 + inset, 0.75 - inset, 2.4, 0.5),
+                    _ => (0.75 + inset, 1.0 - inset, 2.2, 0.7),
                 };
                 let height = height * (0.8 + 0.4 * bj);
                 let wheat_a = lin(0xc49a44);
@@ -670,17 +928,16 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                 let color = match field.kind {
                     0 => crate::core::mix3(wheat_a, wheat_b, field.tint),
                     2 => crate::core::mix3(wheat_a, grass_b, field.tint * 0.7),
-                    3 => grass_a,
                     1 | 4 | 5 => crate::core::mix3(grass_a, grass_b, field.tint),
                     _ => grass_a,
                 };
-                let color = [color[0] * 1.15, color[1] * 1.15, color[2] * 1.15];
+                let color = [color[0] * 1.1, color[1] * 1.1, color[2] * 1.1];
                 let base = Vec3::new(x, h, z);
                 let uv = [
-                    Vec2::new(u0, v1),
-                    Vec2::new(u1, v1),
-                    Vec2::new(u1, v0),
-                    Vec2::new(u0, v0),
+                    Vec2::new(cell * 0.25 + inset, v1),
+                    Vec2::new((cell + 1.0) * 0.25 - inset, v1),
+                    Vec2::new((cell + 1.0) * 0.25 - inset, v0),
+                    Vec2::new(cell * 0.25 + inset, v0),
                 ];
                 for cross in [0.0f32, std::f32::consts::FRAC_PI_2] {
                     let dir = Vec3::new((angle + cross).cos(), 0.0, (angle + cross).sin());
@@ -691,20 +948,9 @@ fn add_cover(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
                     mb.quad_uv(a, b, c, d, Vec3::Y, color, uv);
                 }
             }
-            let wide = d.abs() > 60.0;
-            d += if opening {
-                1.4
-            } else if wide {
-                5.5
-            } else {
-                2.4
-            };
+            d += if d.abs() > 96.0 { 5.5 } else { 3.2 };
         }
-        z += if z > OPENING_STRETCH.z0 && z < OPENING_STRETCH.z1 {
-            1.4
-        } else {
-            2.4
-        };
+        z += 2.6;
     }
 }
 

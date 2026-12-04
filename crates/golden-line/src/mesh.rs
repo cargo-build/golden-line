@@ -1,6 +1,6 @@
 //! A small CPU mesh builder for the procedural world.
 //!
-//! Everything static shares one vertex-coloured material, so the terrain, the
+//! Everything static but the land shares one vertex-coloured material, so the
 //! permanent way, trees and buildings are merged into a single mesh per chunk.
 
 use bevy::asset::RenderAssetUsages;
@@ -233,26 +233,6 @@ impl MeshBuilder {
         // gable ends
         self.triangle(eave_l0, eave_r0, ridge0, shade(color, 0.75));
         self.triangle(eave_r1, eave_l1, ridge1, shade(color, 0.75));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn quad4(
-        &mut self,
-        a: Vec3,
-        b: Vec3,
-        c: Vec3,
-        d: Vec3,
-        na: Vec3,
-        nb: Vec3,
-        nc: Vec3,
-        nd: Vec3,
-        color: [f32; 3],
-    ) {
-        let ia = self.vertex(a, na, color);
-        let ib = self.vertex(b, nb, color);
-        let ic = self.vertex(c, nc, color);
-        let id = self.vertex(d, nd, color);
-        self.indices.extend_from_slice(&[ia, ib, ic, ia, ic, id]);
     }
 
     pub fn add_index_triangle(&mut self, a: u32, b: u32, c: u32) {

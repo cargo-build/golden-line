@@ -52,6 +52,24 @@ pub struct ShotState {
     bridge: Option<BridgeView>,
     tunnel_exit: Option<f32>,
     drone_t: f32,
+    drone_lift: Option<f32>,
+}
+
+/// `GOLDEN_LINE_PRESET=sunset`: the opening again at sunset, a little lower,
+/// so the engine stands dark against the burning haze.
+static SUNSET: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var("GOLDEN_LINE_PRESET").is_ok_and(|preset| preset == "sunset")
+});
+
+/// True when no ground rises into the sight line.
+fn line_clear(world: &World, from: Vec3, to: Vec3, margin: f32, samples: usize) -> bool {
+    (1..samples).all(|i| {
+        let t = i as f32 / samples as f32;
+        let x = lerp(from.x, to.x, t);
+        let z = lerp(from.z, to.z, t);
+        let y = lerp(from.y, to.y, t);
+        world.terrain.height(x, z, false) <= y - margin * (1.0 - t)
+    })
 }
 
 fn line_state_tunnel(world: &World, z: f32) -> bool {
@@ -248,8 +266,23 @@ const EXIT_KEYS: [(f32, [f32; 7]); 11] = [
 
 pub fn pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState, dt: f32) -> ShotPose {
     state.drone_t += dt;
+    if let Ok(values) = std::env::var("GOLDEN_LINE_DEBUG_CAM") {
+        let v: Vec<f32> = values.split(',').filter_map(|t| t.parse().ok()).collect();
+        if v.len() == 7 {
+            let (d, up, back, fov) = (v[0], v[1], v[2], v[3]);
+            let position = train.point_along(world, ride.s_front, back, d, up);
+            let target = train.point_along(world, ride.s_front, v[6], v[4], v[5]);
+            return ShotPose {
+                position,
+                target,
+                up: Vec3::Y,
+                fov,
+                interior: false,
+            };
+        }
+    }
     match ride.mode {
-        CameraMode::Drone => drone_pose(world, train, ride, state),
+        CameraMode::Drone => drone_pose(world, train, ride, state, dt),
         CameraMode::Trackside => trackside_pose(world, train, ride, state),
         CameraMode::Bridge => bridge_pose(train, ride, state),
         CameraMode::Interior => interior_pose(train, ride),
@@ -258,25 +291,86 @@ pub fn pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState, dt
     }
 }
 
-fn drone_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState) -> ShotPose {
+fn drone_pose(
+    world: &World,
+    train: &Train,
+    ride: &Ride,
+    state: &mut ShotState,
+    dt: f32,
+) -> ShotPose {
     let opening_end = world.track.s_of_z_at(2110.0) + 200.0;
     if ride.s_front < opening_end && ride.s_front > world.track.s_of_z_at(1500.0) {
-        // The composed opening: a low lens behind the engine's left shoulder, holding
-        // the horizon and the engine on the marks the reference uses.
-        let u = 0.5 - 0.5 * (std::f32::consts::PI * (state.drone_t / 11.0).min(1.0)).cos();
-        let drift = (state.drone_t - 11.0).max(0.0);
-        let along = lerp(-15.5, -18.0, u) + 14.0 * (drift * 0.07).sin();
-        let lat = lerp(19.0, 17.2, u) + 3.0 * (drift * 0.053).sin();
-        let up = lerp(3.5, 3.15, u) + 1.1 * (drift * 0.041).sin();
-        let position = train.point_along(world, ride.s_front, 13.0 - along, -lat, up);
+        // The composed opening: a low lens behind the engine's left shoulder,
+        // holding the engine and the horizon on the marks the reference uses.
+        let (lat, up, fov, place) = if *SUNSET {
+            ([19.5, 18.0], [3.5, 3.2], 34.0, [0.665, 0.5, 0.66, 0.51])
+        } else {
+            ([19.0, 17.2], [3.5, 3.15], 33.0, [0.65, 0.44, 0.675, 0.455])
+        };
+        // The lowest the lens rides over the ground; standing crop this tall
+        // must never hide the running gear; how well the ground clears the sight line.
+        let (clear, crop, sight) = (2.2, 1.7, 0.5);
+        let t = state.drone_t;
+        let u = 0.5 - 0.5 * (std::f32::consts::PI * (t / 11.0).min(1.0)).cos();
+        let drift = (t - 11.0).max(0.0);
+        // Left running past its move, the take climbs, swings out and holds the
+        // engine instead, however high the ground or the trees have made it climb.
+        let retire = smoothstep(0.0, 14.0, drift);
+        let a = lerp(-15.5, -18.0, u) + 14.0 * (drift * 0.07).sin() - 13.0 * retire;
+        let l = lerp(lat[0], lat[1], u) + 3.0 * (drift * 0.053).sin() + 9.0 * retire;
+        let h = lerp(up[0], up[1], u) + 1.1 * (drift * 0.041).sin() + 6.5 * retire;
+        let mut position = train.point_along(world, ride.s_front, 13.0 - a, -l, h);
         let engine = train.point_along(world, ride.s_front, 6.3, 0.0, 2.2);
-        let ex = lerp(0.65, 0.675, u);
-        let hz = lerp(0.44, 0.455, u);
+
+        // Stay above ground and canopy.
+        let biome = world.terrain.biome_at(position.z);
+        let canopy = biome.pine.max(biome.tunnel * 0.8) * 13.0;
+        let floor = world.terrain.height(position.x, position.z, false) + clear + canopy;
+        let mut need = (floor - position.y).max(0.0);
+        if retire < 1.0 {
+            // Where the ground rises toward the line, standing wheat would
+            // swallow the wheels: look over it. Only ever a small lift.
+            let p = train.point_along(world, ride.s_front, 8.0, 0.0, 0.35);
+            let over = (3..=14)
+                .map(|i| {
+                    let s = i as f32 / 18.0;
+                    let top = world.terrain.height(
+                        lerp(position.x, p.x, s),
+                        lerp(position.z, p.z, s),
+                        false,
+                    ) + crop;
+                    (top - p.y * s) / (1.0 - s) - position.y
+                })
+                .fold(0.0f32, f32::max);
+            need = need.max(over.min(2.5) * (1.0 - retire));
+        }
+        // Rise until the train is actually visible.
+        let mut probe = position + Vec3::Y * need;
+        while !line_clear(world, probe, engine, sight, 18) && need < 35.0 {
+            probe.y += 5.0;
+            need += 5.0;
+        }
+        let lift = match state.drone_lift {
+            None => need,
+            Some(previous) => {
+                let rate = if need > previous { 2.4 } else { 0.7 };
+                previous + (need - previous) * (1.0 - (-dt * rate).exp())
+            }
+        };
+        state.drone_lift = Some(lift);
+        position.y += lift;
+
+        let ex = lerp(place[0], place[2], u);
+        let hz = lerp(place[1], place[3], u);
+        let target = marked_target(position, engine, fov, ex, hz, true).lerp(
+            marked_target(position, engine, fov, ex, 0.63, false),
+            retire,
+        );
         return ShotPose {
             position,
-            target: marked_target(position, engine, 33.0, ex, hz, true),
+            target,
             up: Vec3::Y,
-            fov: 33.0,
+            fov,
             interior: false,
         };
     }
@@ -414,7 +508,7 @@ fn tunnel_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState)
         state.tunnel_exit = tunnel_exit_ahead(world, z);
     }
     let Some(exit_s) = state.tunnel_exit else {
-        return drone_pose(world, train, ride, state);
+        return drone_pose(world, train, ride, state, 0.0);
     };
     let past = ride.s_front - exit_s;
     let k = keyed(&EXIT_KEYS, past);
