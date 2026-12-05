@@ -297,10 +297,15 @@ fn setup(
     };
     commands.insert_resource(ride);
 
+    // The sunset preset is the reference's, whose clock reads 0.36 three seconds into the take.
     let start_t = std::env::var("GOLDEN_LINE_TOD")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0.1);
+        .unwrap_or(if crate::shots::sunset() {
+            TimeOfDay::before(0.36, 3.0)
+        } else {
+            0.1
+        });
     let mut tod = TimeOfDay::new(start_t);
     tod.update(0.0, 1.0);
     let sky_params = tod.params.clone();

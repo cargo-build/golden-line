@@ -148,6 +148,9 @@ pub struct TimeOfDay {
     pub params: Params,
 }
 
+/// Seconds spent crossing each stretch of the day.
+const PACE: [(f32, f32); 3] = [(0.46, 235.0), (0.78, 165.0), (1.0, 110.0)];
+
 impl TimeOfDay {
     pub fn new(start: f32) -> Self {
         let mut this = Self {
@@ -233,16 +236,20 @@ impl TimeOfDay {
         let _ = COLOR_KEYS;
     }
 
+    /// The clock `seconds` before `t` on the day's first stretch.
+    pub fn before(t: f32, seconds: f32) -> f32 {
+        t - seconds * PACE[0].0 / PACE[0].1
+    }
+
     pub fn update(&mut self, dt: f32, speed: f32) {
         let step = dt * speed;
         if self.t >= 1.0 {
             self.held += step;
             return;
         }
-        let pace = [(0.46, 235.0), (0.78, 165.0), (1.0, 110.0)];
-        let leg = pace.iter().position(|(to, _)| self.t < *to).unwrap_or(2);
-        let from = if leg == 0 { 0.0 } else { pace[leg - 1].0 };
-        let (to, seconds) = pace[leg];
+        let leg = PACE.iter().position(|(to, _)| self.t < *to).unwrap_or(2);
+        let from = if leg == 0 { 0.0 } else { PACE[leg - 1].0 };
+        let (to, seconds) = PACE[leg];
         self.t = (self.t + step * (to - from) / seconds).min(1.0);
         self.evaluate();
     }
@@ -255,5 +262,22 @@ impl TimeOfDay {
         self.t = 0.02;
         self.held = 0.0;
         self.evaluate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reference's own numbers at its sunset clock, read from the running build.
+    #[test]
+    fn sunset_take_reads_the_reference_clock() {
+        let mut tod = TimeOfDay::new(TimeOfDay::before(0.36, 3.0));
+        for _ in 0..300 {
+            tod.update(0.01, 1.0);
+        }
+        assert!((tod.t - 0.36).abs() < 1e-4, "{}", tod.t);
+        assert!((tod.params.sun_elevation - 3.76529).abs() < 1e-3);
+        assert!((tod.params.sun_intensity - 3.83798).abs() < 1e-3);
     }
 }

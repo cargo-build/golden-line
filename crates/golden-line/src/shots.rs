@@ -61,6 +61,10 @@ static SUNSET: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var("GOLDEN_LINE_PRESET").is_ok_and(|preset| preset == "sunset")
 });
 
+pub fn sunset() -> bool {
+    *SUNSET
+}
+
 /// True when no ground rises into the sight line.
 fn line_clear(world: &World, from: Vec3, to: Vec3, margin: f32, samples: usize) -> bool {
     (1..samples).all(|i| {
