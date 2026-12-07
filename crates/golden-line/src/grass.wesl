@@ -4,11 +4,13 @@
 // instance matrix is also the clump's record: its columns carry the field
 // (kind and tint), the clump's height, its random stream and its verge share.
 // Lighting is Lambert, a shadowed transmission term and an analytic stand-in
-// for the sky's ambient light; the train's shadow is cast analytically.
+// for the sky's ambient light; the sun arrives through the cascaded shadows.
 
 import bevy_pbr::render::forward_io::{FragmentOutput, Vertex, VertexOutput};
 import bevy_pbr::render::mesh_functions;
-import bevy_pbr::render::mesh_view_bindings::view;
+import bevy_pbr::render::mesh_view_bindings::{lights, view};
+import bevy_pbr::render::mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT;
+import bevy_pbr::render::shadows;
 import bevy_pbr::render::view_transformations::position_world_to_clip;
 
 struct GrassUniforms {
@@ -21,7 +23,6 @@ struct GrassUniforms {
     ground: vec4<f32>,   // rgb: hemisphere ground, w: lamps
     horizon: vec4<f32>,  // rgb: horizon toward the sun, w: glow strength
     bounce: vec4<f32>,   // rgb: warm bounce of the sunlit country
-    columns: array<vec4<f32>, 14>, // the train: centre and heading, then rail level, half length, half width, height
 };
 
 @group(3) @binding(0) var<uniform> grass: GrassUniforms;
@@ -232,30 +233,20 @@ fn vertex(input: Vertex) -> VertexOutput {
     return out;
 }
 
-/// How much of the sun reaches a point: each vehicle is a slab, and a point is
-/// in its shadow when its ray toward the sun crosses the slab's mid height
-/// inside its footprint.
-fn train_shadow(p: vec3<f32>) -> f32 {
-    let sun = normalize(grass.sun_dir.xyz);
-    let flat_len = max(length(sun.xz), 1e-4);
-    let toward = sun.xz / flat_len;
-    var lit = 1.0;
-    for (var i = 0u; i < 7u; i = i + 1u) {
-        let a = grass.columns[i * 2u];
-        let b = grass.columns[i * 2u + 1u];
-        let rise = b.x + b.w * 0.5 - p.y;
-        if rise <= 0.0 {
-            continue;
-        }
-        let run = rise * flat_len / max(sun.y, 0.02);
-        let q = p.xz + toward * run - a.xy;
-        let along = clamp(dot(q, a.zw), -b.y, b.y);
-        let lateral = length(q - a.zw * along);
-        let soft = 0.6 + run * 0.05;
-        let cover = 1.0 - smoothstep(b.z - soft, b.z + soft, lateral);
-        lit = min(lit, 1.0 - cover);
+/// How much of the sun reaches a point through the cascaded shadows, where the
+/// train, the trees and the lineside stand between it and the light.
+fn sun_shadow(world: vec3<f32>, frag_coord: vec2<f32>) -> f32 {
+    if (lights.n_directional_lights == 0u) {
+        return 1.0;
     }
-    return lit;
+    let key = &lights.directional_lights[0];
+    if (((*key).flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) == 0u) {
+        return 1.0;
+    }
+    let view_z = (view.view_from_world * vec4<f32>(world, 1.0)).z;
+    return shadows::fetch_directional_shadow(
+        0u, vec4<f32>(world, 1.0), (*key).direction_to_light.xyz, view_z, frag_coord,
+    );
 }
 
 @fragment
@@ -321,7 +312,9 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
         is_wheat,
     );
     let deep = mix(mix(in_crop * 0.4 + 0.66, in_crop, against), 1.0, lamps);
-    let light = grass.sun.rgb * grass.sun.w * deep * train_shadow(in.world_position.xyz);
+    // The shadow lookup is offset along the sun, as it is on the ground.
+    let shadow = sun_shadow(in.world_position.xyz, in.position.xy);
+    let light = grass.sun.rgb * grass.sun.w * deep * shadow;
 
     let facing = clamp(dot(n, sun), 0.0, 1.0);
     // Looking toward the sun through the leaf, plus a soft wrap onto the side facing away from it.

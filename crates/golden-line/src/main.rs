@@ -14,12 +14,14 @@ mod haze;
 mod hud;
 mod layout;
 mod mesh;
+mod shadows;
 mod shots;
 mod sky;
 mod terrain;
 mod tod;
 mod town;
 mod track;
+mod trackway;
 mod train;
 mod world;
 

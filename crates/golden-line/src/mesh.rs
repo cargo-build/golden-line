@@ -1,7 +1,6 @@
 //! A small CPU mesh builder for the procedural world.
 //!
-//! Everything static but the land shares one vertex-coloured material, so the
-//! permanent way, trees and buildings are merged into a single mesh per chunk.
+//! Sleepers, trees and buildings share the opaque mesh of each chunk.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
@@ -18,6 +17,25 @@ pub struct MeshBuilder {
 
 fn shade(color: [f32; 3], k: f32) -> [f32; 3] {
     [color[0] * k, color[1] * k, color[2] * k]
+}
+
+/// Outward-wound corners shared by coloured meshes and the track material.
+pub(crate) fn box_faces(center: Vec3, half: Vec3, rotation: Quat) -> [[Vec3; 4]; 6] {
+    let x = rotation * Vec3::X * half.x;
+    let y = rotation * Vec3::Y * half.y;
+    let z = rotation * Vec3::Z * half.z;
+    let face = |offset: Vec3, u: Vec3, v: Vec3| {
+        let c = center + offset;
+        [c - u - v, c + u - v, c + u + v, c - u + v]
+    };
+    [
+        face(x, y, z),
+        face(-x, -y, z),
+        face(y, z, x),
+        face(-y, -z, x),
+        face(z, x, y),
+        face(-z, -x, y),
+    ]
 }
 
 impl MeshBuilder {
@@ -108,53 +126,9 @@ impl MeshBuilder {
     }
 
     pub fn add_box_rot(&mut self, center: Vec3, half: Vec3, rotation: Quat, color: [f32; 3]) {
-        let x = rotation * Vec3::X * half.x;
-        let y = rotation * Vec3::Y * half.y;
-        let z = rotation * Vec3::Z * half.z;
-        let p = |a: f32, b: f32, c: f32| center + x * a + y * b + z * c;
-        // +X, -X, +Y, -Y, +Z, -Z
-        self.quad(
-            p(1.0, -1.0, -1.0),
-            p(1.0, 1.0, -1.0),
-            p(1.0, 1.0, 1.0),
-            p(1.0, -1.0, 1.0),
-            color,
-        );
-        self.quad(
-            p(-1.0, 1.0, -1.0),
-            p(-1.0, -1.0, -1.0),
-            p(-1.0, -1.0, 1.0),
-            p(-1.0, 1.0, 1.0),
-            color,
-        );
-        self.quad(
-            p(-1.0, 1.0, -1.0),
-            p(-1.0, 1.0, 1.0),
-            p(1.0, 1.0, 1.0),
-            p(1.0, 1.0, -1.0),
-            color,
-        );
-        self.quad(
-            p(-1.0, -1.0, 1.0),
-            p(-1.0, -1.0, -1.0),
-            p(1.0, -1.0, -1.0),
-            p(1.0, -1.0, 1.0),
-            color,
-        );
-        self.quad(
-            p(-1.0, -1.0, 1.0),
-            p(1.0, -1.0, 1.0),
-            p(1.0, 1.0, 1.0),
-            p(-1.0, 1.0, 1.0),
-            color,
-        );
-        self.quad(
-            p(1.0, -1.0, -1.0),
-            p(-1.0, -1.0, -1.0),
-            p(-1.0, 1.0, -1.0),
-            p(1.0, 1.0, -1.0),
-            color,
-        );
+        for [a, b, c, d] in box_faces(center, half, rotation) {
+            self.quad(a, b, c, d, color);
+        }
     }
 
     /// A cylinder around `axis`, centred at `center`, extending `half_len`

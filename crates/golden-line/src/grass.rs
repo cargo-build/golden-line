@@ -18,7 +18,6 @@ use bevy::shader::ShaderRef;
 
 use crate::app::CameraRig;
 use crate::app::{GroundGrids, RenderOrigin, Ride, WorldRes};
-use crate::consist::Train;
 use crate::core::{Rng, lerp, smoothstep};
 use crate::tod::TimeOfDay;
 
@@ -99,9 +98,6 @@ pub struct GrassUniforms {
     pub horizon: Vec4,
     /// rgb: warm bounce of the sunlit country.
     pub bounce: Vec4,
-    /// The train, for its shadow on the crop: per vehicle its centre and
-    /// heading in the plane, then rail level, half length, half width, height.
-    pub columns: [Vec4; 14],
 }
 
 impl Material for GrassMaterial {
@@ -256,7 +252,6 @@ fn setup(
         let material = materials.add(GrassMaterial {
             uniforms: GrassUniforms {
                 frame: Vec4::new(0.0, 0.0, kind as f32, ring as f32),
-                columns: [Vec4::ZERO; 14],
                 ..default()
             },
             noise: noise.clone(),
@@ -325,12 +320,10 @@ impl Place {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update(
-    time: Res<Time>,
     world: Res<WorldRes>,
-    _ride: Res<Ride>,
+    ride: Res<Ride>,
     origin: Res<RenderOrigin>,
     tod: Res<TimeOfDay>,
-    train: Res<Train>,
     grids: Res<GroundGrids>,
     noise: Res<NoiseSheet>,
     camera: Query<(&Transform, &Projection, &Camera), (With<CameraRig>, Without<Slot>)>,
@@ -582,23 +575,6 @@ fn update(
     let p = &tod.params;
     let sun_visible = ((p.sun_elevation + 1.0) / 2.0).clamp(0.0, 1.0);
     let sun_dir = crate::sky::sun_direction(p.sun_elevation);
-    let mut columns = [Vec4::ZERO; 14];
-    for (i, vehicle) in train.vehicles.iter().enumerate() {
-        let forward = vehicle.pose.rotation * Vec3::Z;
-        let flat = Vec2::new(forward.x, forward.z).normalize_or(Vec2::Y);
-        columns[i * 2] = Vec4::new(
-            vehicle.pose.position.x,
-            vehicle.pose.position.z,
-            flat.x,
-            flat.y,
-        );
-        columns[i * 2 + 1] = Vec4::new(
-            vehicle.pose.position.y,
-            vehicle.length / 2.0,
-            1.45,
-            if i == 0 { 4.1 } else { 3.9 },
-        );
-    }
     let (wind_x, wind_y) = {
         let length = (0.86f32 * 0.86 + 0.51 * 0.51).sqrt();
         (0.86 / length, 0.51 / length)
@@ -610,7 +586,7 @@ fn update(
         let u = &mut material.uniforms;
         u.wind = Vec4::new(wind_x, wind_y, tan_v * 2.0 * 0.52 / height, 1.0);
         u.frame.y = origin.0;
-        u.frame.x = time.elapsed_secs();
+        u.frame.x = ride.time;
         u.sun_dir = sun_dir.extend(sun_visible);
         u.sun = Vec4::new(
             p.sun_color[0],
@@ -639,7 +615,6 @@ fn update(
             p.sun_color[2] * bounce,
             0.0,
         );
-        u.columns = columns;
     }
 }
 

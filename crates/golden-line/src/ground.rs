@@ -54,57 +54,46 @@ impl MaterialExtension for GroundExtension {
 }
 
 pub fn ground_material(p: &Params, noise: Handle<Image>, slopes: Handle<Image>) -> GroundMaterial {
-    let mut material = GroundMaterial {
+    GroundMaterial {
         base: StandardMaterial {
             perceptual_roughness: 1.0,
             metallic: 0.0,
             ..default()
         },
         extension: GroundExtension {
-            uniforms: GroundUniforms {
-                sun_dir: Vec4::ZERO,
-                sun_tan: Vec4::ZERO,
-                bounce: Vec4::ZERO,
-                hemi: Vec4::ZERO,
-            },
+            uniforms: uniforms(p, 0.0, 0.0),
             noise,
             slopes,
         },
-    };
-    update_ground_material(&mut material, p, 0.0, 0.0);
-    material
+    }
 }
 
-/// Follows the hour, the clock and the render origin.
-pub fn update_ground_material(
-    material: &mut GroundMaterial,
-    p: &Params,
-    elapsed: f32,
-    origin: f32,
-) {
+/// The sun and sky of the hour for a surface that reads them as the land does.
+pub fn uniforms(p: &Params, elapsed: f32, origin: f32) -> GroundUniforms {
     let sun = crate::sky::sun_direction(p.sun_elevation);
     let visible = ((p.sun_elevation + 1.0) / 2.0).clamp(0.0, 1.0);
-    let uniforms = &mut material.extension.uniforms;
-    uniforms.sun_dir = Vec4::new(sun.x, sun.y, sun.z, visible);
-    uniforms.sun_tan = Vec4::new(
-        p.sun_elevation.to_radians().tan(),
-        p.ground_fill,
-        elapsed,
-        origin,
-    );
     let bounce = p.sun_intensity * 0.036 * visible;
-    uniforms.bounce = Vec4::new(
-        p.sun_color[0] * bounce,
-        p.sun_color[1] * bounce,
-        p.sun_color[2] * bounce,
-        0.0,
-    );
-    uniforms.hemi = Vec4::new(
-        p.hemi_sky[0] - p.hemi_ground[0],
-        p.hemi_sky[1] - p.hemi_ground[1],
-        p.hemi_sky[2] - p.hemi_ground[2],
-        p.hemi_intensity,
-    );
+    GroundUniforms {
+        sun_dir: Vec4::new(sun.x, sun.y, sun.z, visible),
+        sun_tan: Vec4::new(
+            p.sun_elevation.to_radians().tan(),
+            p.ground_fill,
+            elapsed,
+            origin,
+        ),
+        bounce: Vec4::new(
+            p.sun_color[0] * bounce,
+            p.sun_color[1] * bounce,
+            p.sun_color[2] * bounce,
+            0.0,
+        ),
+        hemi: Vec4::new(
+            p.hemi_sky[0] - p.hemi_ground[0],
+            p.hemi_sky[1] - p.hemi_ground[1],
+            p.hemi_sky[2] - p.hemi_ground[2],
+            p.hemi_intensity,
+        ),
+    }
 }
 
 pub struct GroundPlugin;

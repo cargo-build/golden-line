@@ -117,6 +117,7 @@ impl Default for Ride {
 #[derive(Resource, Clone)]
 pub struct WorldMaterials {
     pub ground: Handle<crate::ground::GroundMaterial>,
+    pub track: Handle<crate::trackway::TrackMaterial>,
     pub opaque: Handle<StandardMaterial>,
     pub leaves: Handle<StandardMaterial>,
     pub grass: Handle<StandardMaterial>,
@@ -142,6 +143,15 @@ pub struct ChunkAnchor {
 
 #[derive(Component)]
 pub struct CameraRig;
+
+/// A lamp inside one vehicle of the train. The reference has no lamp that
+/// lights the world: its interiors carry their own light in their materials,
+/// and from outside the firebox glow is paint alone. A lamp is therefore shown
+/// only to the camera that sits in its vehicle.
+#[derive(Component)]
+struct CabinLamp {
+    mode: CameraMode,
+}
 
 #[derive(Resource)]
 pub struct DirectorClock {
@@ -221,6 +231,8 @@ pub fn run() {
         MaterialPlugin::<sky::SkyMaterial>::default(),
         MaterialPlugin::<sky::WaterMaterial>::default(),
         crate::ground::GroundPlugin,
+        crate::shadows::ShadowReachPlugin,
+        crate::trackway::TrackwayPlugin,
     ));
     app.add_systems(
         Startup,
@@ -237,6 +249,7 @@ pub fn run() {
         Update,
         (
             simulate,
+            cabin_lamps,
             update_train_transforms,
             train::update_wheels,
             update_chunk_anchors,
@@ -251,7 +264,7 @@ pub fn run() {
         )
             .chain(),
     )
-    .add_systems(Update, (update_environment, update_ground))
+    .add_systems(Update, (update_environment, update_ground).after(simulate))
     .run();
 }
 
@@ -263,6 +276,7 @@ fn setup(
     mut sky_assets: ResMut<Assets<sky::SkyMaterial>>,
     mut water_assets: ResMut<Assets<sky::WaterMaterial>>,
     mut ground_assets: ResMut<Assets<crate::ground::GroundMaterial>>,
+    mut track_assets: ResMut<Assets<crate::trackway::TrackMaterial>>,
     mut images: ResMut<Assets<Image>>,
     asset_server: Res<AssetServer>,
     settings: Res<WinitSettings>,
@@ -333,49 +347,31 @@ fn setup(
     // Tiling, filtered, with a mip chain and 8x anisotropy, as the reference
     // reads its sheet: the ground grain keeps its far levels from shimmering
     // and the sky picks its levels by hand.
-    let noise_image = with_mips(
-        Image::from_buffer(
-            noise_png,
-            ImageType::Extension("png"),
-            CompressedImageFormats::NONE,
-            false,
-            ImageSampler::Descriptor(ImageSamplerDescriptor {
-                address_mode_u: ImageAddressMode::Repeat,
-                address_mode_v: ImageAddressMode::Repeat,
-                mag_filter: ImageFilterMode::Linear,
-                min_filter: ImageFilterMode::Linear,
-                mipmap_filter: ImageFilterMode::Linear,
-                anisotropy_clamp: 8,
-                ..default()
-            }),
-            RenderAssetUsages::RENDER_WORLD,
-        )
-        .expect("noise texture"),
-    );
+    let noise_image = tiling_image(noise_png, "noise sheet");
     let sky_noise = images.add(noise_image.clone());
     let ground_noise = images.add(noise_image.clone());
     // The slopes of the ground grain, read the same way as the noise sheet.
-    let slopes = images.add(with_mips(
-        Image::from_buffer(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../assets/textures/noise-normal.png"
-            )),
-            ImageType::Extension("png"),
-            CompressedImageFormats::NONE,
-            false,
-            ImageSampler::Descriptor(ImageSamplerDescriptor {
-                address_mode_u: ImageAddressMode::Repeat,
-                address_mode_v: ImageAddressMode::Repeat,
-                mag_filter: ImageFilterMode::Linear,
-                min_filter: ImageFilterMode::Linear,
-                mipmap_filter: ImageFilterMode::Linear,
-                anisotropy_clamp: 8,
-                ..default()
-            }),
-            RenderAssetUsages::RENDER_WORLD,
-        )
-        .expect("slope texture"),
+    let slopes = images.add(tiling_image(
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/textures/noise-normal.png"
+        )),
+        "slope sheet",
+    ));
+    // Two layers of the reference's surface sheets, one image each: ballast is its fourth.
+    let ballast_albedo = images.add(tiling_image(
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/textures/surface-albedo-4.png"
+        )),
+        "ballast albedo sheet",
+    ));
+    let ballast_slopes = images.add(tiling_image(
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/textures/surface-normal-4.png"
+        )),
+        "ballast slope sheet",
     ));
     // The ground takes the grey red channel. The sky keeps the three
     // independent channels, or the cumulus loses its octaves into a wash.
@@ -449,8 +445,14 @@ fn setup(
     let world_materials = WorldMaterials {
         ground: ground_assets.add(crate::ground::ground_material(
             &sky_params,
-            ground_noise,
+            ground_noise.clone(),
             slopes,
+        )),
+        track: track_assets.add(crate::trackway::track_material(
+            &sky_params,
+            ground_noise,
+            ballast_albedo,
+            ballast_slopes,
         )),
         opaque: opaque.clone(),
         leaves: leaves.clone(),
@@ -479,6 +481,10 @@ fn setup(
                     shadow_maps_enabled: false,
                     ..default()
                 },
+                CabinLamp {
+                    mode: CameraMode::Cab,
+                },
+                Visibility::Hidden,
                 Transform::from_xyz(0.0, 1.9, -5.0),
             ));
         });
@@ -493,6 +499,10 @@ fn setup(
                     shadow_maps_enabled: false,
                     ..default()
                 },
+                CabinLamp {
+                    mode: CameraMode::Interior,
+                },
+                Visibility::Hidden,
                 Transform::from_xyz(1.05, 1.65, 0.15),
             ));
             p.spawn((
@@ -503,6 +513,10 @@ fn setup(
                     shadow_maps_enabled: false,
                     ..default()
                 },
+                CabinLamp {
+                    mode: CameraMode::Interior,
+                },
+                Visibility::Hidden,
                 Transform::from_xyz(0.0, 2.7, -4.0),
             ));
         });
@@ -636,47 +650,49 @@ fn spawn_chunk(
     data: ChunkData,
     origin_z: f32,
 ) -> Entity {
-    commands.spawn((
-        Mesh3d(meshes.add(data.terrain)),
-        MeshMaterial3d(materials.ground.clone()),
-        Transform::from_xyz(0.0, 0.0, data.z0 - origin_z),
-        ChunkAnchor { z0: data.z0 },
-    ));
-    let entity = commands
+    // Eviction and origin shifts must cover every surface of the same chunk.
+    commands
         .spawn((
-            Mesh3d(meshes.add(data.opaque)),
-            MeshMaterial3d(materials.opaque.clone()),
-            Transform::from_xyz(0.0, 0.0, data.z0 - origin_z),
             ChunkAnchor { z0: data.z0 },
+            Transform::from_xyz(0.0, 0.0, data.z0 - origin_z),
+            Visibility::default(),
         ))
-        .id();
-    if let Some(leaves) = data.leaves {
-        commands.spawn((
-            Mesh3d(meshes.add(leaves)),
-            MeshMaterial3d(materials.leaves.clone()),
-            Transform::from_xyz(0.0, 0.0, data.z0 - origin_z),
-            ChunkAnchor { z0: data.z0 },
-        ));
-    }
-    if let Some(grass) = data.grass {
-        commands.spawn((
-            Mesh3d(meshes.add(grass)),
-            MeshMaterial3d(materials.grass.clone()),
-            Transform::from_xyz(0.0, 0.0, data.z0 - origin_z),
-            ChunkAnchor { z0: data.z0 },
-            NotShadowCaster,
-        ));
-    }
-    if let Some(water_mesh) = data.water {
-        commands.spawn((
-            Mesh3d(meshes.add(water_mesh)),
-            MeshMaterial3d(materials.water.clone()),
-            Transform::from_xyz(0.0, 0.0, data.z0 - origin_z),
-            ChunkAnchor { z0: data.z0 },
-            NotShadowCaster,
-        ));
-    }
-    entity
+        .with_children(|chunk| {
+            chunk.spawn((
+                Mesh3d(meshes.add(data.terrain)),
+                MeshMaterial3d(materials.ground.clone()),
+            ));
+            chunk.spawn((
+                Mesh3d(meshes.add(data.track)),
+                MeshMaterial3d(materials.track.clone()),
+                NotShadowCaster,
+            ));
+            chunk.spawn((
+                Mesh3d(meshes.add(data.opaque)),
+                MeshMaterial3d(materials.opaque.clone()),
+            ));
+            if let Some(leaves) = data.leaves {
+                chunk.spawn((
+                    Mesh3d(meshes.add(leaves)),
+                    MeshMaterial3d(materials.leaves.clone()),
+                ));
+            }
+            if let Some(grass) = data.grass {
+                chunk.spawn((
+                    Mesh3d(meshes.add(grass)),
+                    MeshMaterial3d(materials.grass.clone()),
+                    NotShadowCaster,
+                ));
+            }
+            if let Some(water) = data.water {
+                chunk.spawn((
+                    Mesh3d(meshes.add(water)),
+                    MeshMaterial3d(materials.water.clone()),
+                    NotShadowCaster,
+                ));
+            }
+        })
+        .id()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -694,19 +710,7 @@ pub(crate) fn simulate(
     mut camera: Query<(&mut Transform, &mut Projection), With<CameraRig>>,
     origin: Res<RenderOrigin>,
 ) {
-    let dt = time.delta_secs().min(0.05);
-    // A capture may hold the ride at one instant, so every stream has settled
-    // around it by the time the frame is taken.
-    static FREEZE: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
-        std::env::var("GOLDEN_LINE_FREEZE")
-            .ok()
-            .and_then(|value| value.parse().ok())
-    });
-    let dt = if FREEZE.is_some_and(|at| ride.time >= at) {
-        0.0
-    } else {
-        dt
-    };
+    let dt = simulation_step(time.delta_secs(), ride.time, *FREEZE);
     // Input.
     if keys.just_pressed(KeyCode::KeyD) {
         ride.director = !ride.director;
@@ -875,6 +879,7 @@ fn stream_chunks(
     world: Res<WorldRes>,
     ride: Res<Ride>,
     mut chunks: ResMut<Chunks>,
+    mut grounds: ResMut<GroundGrids>,
 ) {
     let z = world.0.track.z_of_s_at(ride.s_front);
     let from = ((z - 900.0) / CHUNK_LEN).floor() as i32;
@@ -898,6 +903,7 @@ fn stream_chunks(
     }
     for index in remove {
         chunks.loaded.remove(&index);
+        grounds.0.retain(|(i, _)| *i != index);
     }
 }
 
@@ -1039,14 +1045,14 @@ fn update_ground(
     origin: Res<RenderOrigin>,
     materials: Res<WorldMaterials>,
     mut ground_assets: ResMut<Assets<crate::ground::GroundMaterial>>,
+    mut track_assets: ResMut<Assets<crate::trackway::TrackMaterial>>,
 ) {
+    let land = crate::ground::uniforms(&tod.params, time.elapsed_secs(), origin.0);
+    if let Some(mut material) = track_assets.get_mut(&materials.track) {
+        material.extension.uniforms = crate::trackway::TrackUniforms::of(&land, &tod.params);
+    }
     if let Some(mut material) = ground_assets.get_mut(&materials.ground) {
-        crate::ground::update_ground_material(
-            &mut material,
-            &tod.params,
-            time.elapsed_secs(),
-            origin.0,
-        );
+        material.extension.uniforms = land;
     }
 }
 
@@ -1113,6 +1119,30 @@ fn mip_chain(data: &mut Vec<u8>, base_w: u32, base_h: u32, max_levels: u32) -> u
         h = nh;
     }
     levels
+}
+
+/// A tiling sheet read the way the reference reads its own: filtered, with a
+/// mip chain and 8x anisotropy, so its grain keeps its far levels from shimmering.
+fn tiling_image(png: &[u8], sheet: &'static str) -> Image {
+    with_mips(
+        Image::from_buffer(
+            png,
+            ImageType::Extension("png"),
+            CompressedImageFormats::NONE,
+            false,
+            ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
+                mag_filter: ImageFilterMode::Linear,
+                min_filter: ImageFilterMode::Linear,
+                mipmap_filter: ImageFilterMode::Linear,
+                anisotropy_clamp: 8,
+                ..default()
+            }),
+            RenderAssetUsages::RENDER_WORLD,
+        )
+        .expect(sheet),
+    )
 }
 
 pub(crate) fn with_mips(mut image: Image) -> Image {
@@ -1275,12 +1305,35 @@ fn decode_foliage() -> Image {
     )
 }
 
+/// The lamps of the cab and of the saloon light their own interior only.
+fn cabin_lamps(ride: Res<Ride>, mut lamps: Query<(&CabinLamp, &mut Visibility)>) {
+    for (lamp, mut visibility) in &mut lamps {
+        *visibility = if ride.mode == lamp.mode {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
 fn hide_train_proxies(mut commands: Commands, names: Query<(Entity, &Name), Added<Name>>) {
     for (entity, name) in &names {
         if name.as_str().contains("shadow") {
             commands.entity(entity).insert(Visibility::Hidden);
         }
     }
+}
+
+static FREEZE: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
+    std::env::var("GOLDEN_LINE_FREEZE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|at: &f32| at.is_finite())
+});
+
+fn simulation_step(delta: f32, elapsed: f32, freeze: Option<f32>) -> f32 {
+    let dt = delta.min(0.05);
+    freeze.map_or(dt, |at| dt.min((at - elapsed).max(0.0)))
 }
 
 fn setup_capture(mut commands: Commands, target: Option<Res<CaptureTarget>>) {
@@ -1301,6 +1354,7 @@ fn setup_capture(mut commands: Commands, target: Option<Res<CaptureTarget>>) {
 
 fn debug_capture(
     time: Res<Time>,
+    ride: Res<Ride>,
     mut plan: ResMut<CapturePlan>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
@@ -1310,7 +1364,8 @@ fn debug_capture(
     };
     plan.timer += time.delta_secs();
     let after = plan.after;
-    if !plan.taken && plan.timer > after {
+    if !plan.taken && plan.timer > after && FREEZE.is_none_or(|at| ride.time >= at) {
+        info!("Capture at {:.3} s, front {:.2} m", ride.time, ride.s_front);
         info!("taking screenshot after {:.1}s", plan.timer);
         plan.taken = true;
         plan.timer = 0.0;
@@ -1341,4 +1396,80 @@ fn town_ahead(world: &World, s_front: f32) -> Option<String> {
         .town
         .as_ref()
         .map(|p| p.name.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_ride_stops_on_the_requested_frame() {
+        let mut elapsed = 0.0;
+        for _ in 0..90 {
+            elapsed += simulation_step(0.047, elapsed, Some(3.0));
+        }
+        assert_eq!(elapsed, 3.0);
+        assert_eq!(simulation_step(0.25, elapsed, None), 0.05);
+    }
+
+    #[test]
+    fn evicting_a_chunk_removes_its_track_and_other_surfaces() {
+        let mut app = App::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let materials = WorldMaterials {
+            ground: default(),
+            track: default(),
+            opaque: default(),
+            leaves: default(),
+            grass: default(),
+            water: default(),
+        };
+        let mesh = || Mesh::from(Cuboid::default());
+        let chunk = ChunkData {
+            z0: 1600.0,
+            terrain: mesh(),
+            track: mesh(),
+            opaque: mesh(),
+            grass: Some(mesh()),
+            leaves: Some(mesh()),
+            water: Some(mesh()),
+            ground: Arc::new(chunk::GroundGrid {
+                z0: 1600.0,
+                row_x: vec![],
+                data: vec![],
+            }),
+        };
+        let world = app.world_mut();
+        let anchor = spawn_chunk(
+            &mut world.commands(),
+            &mut meshes,
+            &materials,
+            chunk,
+            2048.0,
+        );
+        world.flush();
+        let mut surfaces = world.query::<&Mesh3d>();
+        assert_eq!(surfaces.iter(world).count(), 6);
+        world.despawn(anchor);
+        assert_eq!(surfaces.iter(world).count(), 0);
+    }
+
+    #[test]
+    fn camera_cuts_switch_only_the_corresponding_lamps() {
+        use CameraMode::{Cab, Drone, Interior, Trackside};
+        let mut app = App::new();
+        app.init_resource::<Ride>().add_systems(Update, cabin_lamps);
+        let lamps = [Cab, Interior].map(|mode| {
+            app.world_mut()
+                .spawn((CabinLamp { mode }, Visibility::Hidden))
+                .id()
+        });
+        for mode in [Drone, Cab, Interior, Trackside] {
+            app.world_mut().resource_mut::<Ride>().mode = mode;
+            app.update();
+            let lit =
+                lamps.map(|lamp| app.world().get::<Visibility>(lamp) == Some(&Visibility::Visible));
+            assert_eq!(lit, [mode == Cab, mode == Interior]);
+        }
+    }
 }

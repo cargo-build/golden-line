@@ -9,8 +9,8 @@ use bevy::prelude::*;
 use bevy::render::mesh::{Indices, Mesh, PrimitiveTopology, VertexAttributeValues};
 
 use crate::config::{
-    CHUNK_LEN, OPENING_STRETCH, POLE_SPACING, PORTAL_HALF_W, RAIL_CENTRE, RAIL_HEAD_W,
-    TERRAIN_HALF_W, TUNNEL_HALF_W, TUNNEL_SPRING,
+    CHUNK_LEN, OPENING_STRETCH, POLE_SPACING, PORTAL_HALF_W, TERRAIN_HALF_W, TUNNEL_HALF_W,
+    TUNNEL_SPRING,
 };
 use crate::core::{clamp, hash_float, lerp, lin, smoothstep};
 use crate::grass::{GROUND_COLS, GROUND_HALF_D, GROUND_ROW_STEP};
@@ -20,7 +20,7 @@ use crate::terrain::{Biome, Terrain};
 use crate::world::World;
 
 const ROW_STEP: f32 = 2.5;
-fn columns() -> &'static [f32] {
+pub(crate) fn columns() -> &'static [f32] {
     use std::sync::OnceLock;
     static COLUMNS: OnceLock<Vec<f32>> = OnceLock::new();
     COLUMNS.get_or_init(|| {
@@ -55,8 +55,10 @@ fn columns() -> &'static [f32] {
 
 pub struct ChunkData {
     pub z0: f32,
-    /// The land, under the ground material; everything else static is `opaque`.
+    /// The land under the ground material.
     pub terrain: Mesh,
+    /// The ballast shoulder and the rails, under the track material.
+    pub track: Mesh,
     pub opaque: Mesh,
     pub leaves: Option<Mesh>,
     pub grass: Option<Mesh>,
@@ -243,7 +245,8 @@ pub fn build(world: &World, z0: f32) -> ChunkData {
     let mut water = MeshBuilder::with_capacity(600);
 
     let (terrain, horizon) = build_terrain(world, z0, z1);
-    add_track(&mut opaque, world, z0, z1);
+    let track = crate::trackway::build(world, &horizon, z0);
+    add_sleepers(&mut opaque, world, z0, z1);
     add_lineside(&mut opaque, world, z0, z1);
     add_trees(&mut opaque, &mut leaves, world, z0, z1);
     add_cover(&mut grass, world, z0, z1);
@@ -260,6 +263,7 @@ pub fn build(world: &World, z0: f32) -> ChunkData {
     ChunkData {
         z0,
         terrain,
+        track,
         opaque: opaque.build(),
         leaves: if leaves.is_empty() {
             None
@@ -339,7 +343,7 @@ const SUN_Z: f32 = 0.788_010_8;
 /// from the bare land. The shaders compare it with the sun's own tangent, so
 /// a distant ridge throws a shadow kilometres long that grows as the sun sets.
 #[derive(Default)]
-struct Horizon {
+pub(crate) struct Horizon {
     /// Row positions.
     rows: Vec<f32>,
     /// One value per row and column.
@@ -347,7 +351,7 @@ struct Horizon {
 }
 
 impl Horizon {
-    fn at(&self, columns: &[f32], d: f32, z: f32) -> f32 {
+    pub(crate) fn at(&self, columns: &[f32], d: f32, z: f32) -> f32 {
         let nc = columns.len();
         if self.rows.len() < 2 {
             return -0.2;
@@ -549,76 +553,35 @@ fn build_terrain(world: &World, z0: f32, z1: f32) -> (Mesh, Horizon) {
     (mesh, horizon)
 }
 
-fn add_track(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
-    let ballast = lin(0x4a4038);
-    let sleeper = lin(0x3a2a1c);
-    let rail = lin(0x8d8b84);
-    let step = 4.0;
-    let mut z = z0;
-    while z < z1 {
-        let za = z;
-        let zb = (z + step).min(z1);
-        let fa = world.track.frame_at(world.track.s_of_z_at(za));
-        let fb = world.track.frame_at(world.track.s_of_z_at(zb));
-        let pa = |d: f32, dy: f32| Vec3::new(fa.x + fa.sx * d, fa.y + dy, fa.z + fa.sz * d);
-        let pb = |d: f32, dy: f32| Vec3::new(fb.x + fb.sx * d, fb.y + dy, fb.z + fb.sz * d);
-        let c = ballast;
-        mb.quad(
-            pa(-3.4, -0.55),
-            pb(-3.4, -0.55),
-            pb(-2.1, -0.22),
-            pa(-2.1, -0.22),
-            c,
+/// Timber sleepers under the rails, spaced as the reference's are. Some are
+/// fresh and black with creosote, others bleached silver-grey by years of weather.
+fn add_sleepers(mb: &mut MeshBuilder, world: &World, z0: f32, z1: f32) {
+    const SPACING: f32 = 0.65;
+    /// Top of the sleepers under the rail head, as the reference sets it.
+    const SLEEPER_TOP: f32 = -0.17;
+    const HALF_HEIGHT: f32 = 0.0675;
+    let track = &world.track;
+    let s0 = track.s_of_z_at(z0);
+    let s1 = track.s_of_z_at(z1);
+    let fresh = lin(0x3d3027);
+    let bleached = lin(0x7a6f62);
+    let mut k = (s0 / SPACING).ceil() as i32;
+    while k as f32 * SPACING < s1 {
+        let z = track.z_of_s_at(k as f32 * SPACING);
+        let f = track.frame_at(track.s_of_z_at(z));
+        let seed = hash_float(k, 84, 0);
+        let weathered = smoothstep(0.25, 0.92, (seed * 7.7).fract());
+        let tint = 1.0 + ((seed * 13.7).fract() - 0.5) * 0.2;
+        let colour = std::array::from_fn(|c| lerp(fresh[c], bleached[c], weathered) * tint);
+        let yaw = f.heading + (hash_float(k, 81, 0) - 0.5) * 0.034;
+        let centre = Vec3::new(f.x, f.y + SLEEPER_TOP - HALF_HEIGHT, z);
+        mb.add_box_rot(
+            centre,
+            Vec3::new(1.28, HALF_HEIGHT, 0.128),
+            Quat::from_rotation_y(yaw),
+            colour,
         );
-        mb.quad(
-            pa(-2.1, -0.22),
-            pb(-2.1, -0.22),
-            pb(2.1, -0.22),
-            pa(2.1, -0.22),
-            c,
-        );
-        mb.quad(
-            pa(2.1, -0.22),
-            pb(2.1, -0.22),
-            pb(3.4, -0.55),
-            pa(3.4, -0.55),
-            c,
-        );
-        for side in [-1.0f32, 1.0] {
-            let d = side * RAIL_CENTRE;
-            let hw = RAIL_HEAD_W / 2.0;
-            mb.quad(
-                pa(d - hw, 0.0),
-                pb(d - hw, 0.0),
-                pb(d + hw, 0.0),
-                pa(d + hw, 0.0),
-                rail,
-            );
-            mb.quad(
-                pa(d - hw, -0.17),
-                pa(d - hw, 0.0),
-                pb(d - hw, 0.0),
-                pb(d - hw, -0.17),
-                rail,
-            );
-            mb.quad(
-                pa(d + hw, 0.0),
-                pa(d + hw, -0.17),
-                pb(d + hw, -0.17),
-                pb(d + hw, 0.0),
-                rail,
-            );
-        }
-        z = zb;
-    }
-
-    let mut z = z0;
-    while z < z1 {
-        let f = world.track.frame_at(world.track.s_of_z_at(z));
-        let rot = Quat::from_rotation_y(f.heading);
-        let center = Vec3::new(f.x, f.y - 0.23, f.z);
-        mb.add_box_rot(center, Vec3::new(1.32, 0.06, 0.12), rot, sleeper);
-        z += 0.68;
+        k += 1;
     }
 }
 

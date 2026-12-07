@@ -49,7 +49,9 @@ and `cab`. `GOLDEN_LINE_PHOTO=1` hides the HUD, `GOLDEN_LINE_TOD=<0..1>` picks
 the time of day, `GOLDEN_LINE_CAPTURE_AFTER=<seconds>` changes the delay, and
 `GOLDEN_LINE_BRIDGE_CLOSE=1` places the bridge camera nearer the masonry.
 `GOLDEN_LINE_PRESET=sunset` composes the opening again at sunset,
-`GOLDEN_LINE_FREEZE=<seconds>` holds the ride at that moment of the shot, and
+`GOLDEN_LINE_FREEZE=<seconds>` holds the ride and crop wind at that moment.
+Capture waits for both the delay and the requested simulation time. For the
+sunset reference use `GOLDEN_LINE_FREEZE=3.0` and leave `GOLDEN_LINE_TOD` unset.
 `GOLDEN_LINE_DEBUG_CAM=d,up,back,fov,td,tup,tback` puts the lens at metres
 behind the front buffer, sideways and up, looking at a point given the same
 way. Runs use the Intel Vulkan device headless when the NVIDIA driver is held
@@ -63,8 +65,11 @@ point, and terrain heights and field colours around the lake.
 
 ## Scope
 
-This is a structural port, not a pixel-identical one. The world model, motion,
-cameras, time of day and HUD follow upstream. Wheat, grass and wildflowers
+The world model, motion, cameras, time of day and HUD follow upstream.
+The track has a textured ballast shoulder, timber sleepers, profiled rails
+and bolted fishplates. The cab and saloon lamps turn on for their respective
+cameras. The track and nearby crops receive cascaded sun shadows.
+Wheat, grass and wildflowers
 stand as instanced clumps in three rings around the lens, with atlas cards
 beyond 150 m; trees mix layered near crowns with distant cards. Water mirrors
 the sky gradient rather than the scene; the steam plume and ambient audio are
