@@ -78,6 +78,7 @@ pub struct GroundGrid {
 }
 
 pub struct GroundCell {
+    pub horizon: f32,
     pub lateral: f32,
     pub ground: f32,
     pub wheat: f32,
@@ -143,6 +144,7 @@ impl GroundGrid {
         // The masks ignore steepness, so read it from the heights: bare rock stays bare.
         let slope = ((b[0] - a[0] + d[0] - c[0]) * 0.5).hypot((c[0] - a[0] + d[0] - b[0]) * 0.2);
         Some(GroundCell {
+            horizon: bilinear(7),
             lateral,
             ground: bilinear(0),
             wheat: bilinear(1),

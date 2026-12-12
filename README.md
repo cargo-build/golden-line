@@ -73,10 +73,15 @@ point, and terrain heights and field colours around the lake.
 
 The world model, motion, cameras, time of day and HUD follow upstream.
 The track has a textured ballast shoulder, timber sleepers, profiled rails
-and bolted fishplates. The cab and saloon lamps turn on for their respective
-cameras. The track and nearby crops receive cascaded sun shadows.
-Wheat, grass and wildflowers
-stand as instanced clumps in three rings around the lens, with atlas cards
+and bolted fishplates. A contact shadow follows the bodies and 28 axles.
+The train reads paint, lining, baked occlusion, lettering and window data
+from the exported models. Wheels and rods follow distance along the rail,
+and each coach bogie follows the track independently of the body.
+The camera coach switches between clear windows and a shaded view into a
+distant saloon. Interior materials and reflections are still simplified.
+The cab and saloon lamps are visible to their respective cameras.
+The track and nearby crops receive cascaded sun shadows.
+Wheat, grass and wildflowers stand as instanced clumps in three rings around the lens, with atlas cards
 beyond 150 m; trees mix layered near crowns with distant cards. Water mirrors
 the sky gradient rather than the scene; the steam plume and ambient audio are
 simplified. The viaduct has arches, corbels, buttress refuges and cutwaters,
@@ -86,8 +91,10 @@ but not every upstream masonry course.
 
 The upstream Three.js original and its generated assets are MIT-licensed,
 Copyright (c) 2026 Prasenjit (StarKnightt). The Rust/Bevy port is MIT-licensed
-as well; see [LICENSE](LICENSE). Borrowed files keep their upstream form under
-`assets/`.
+as well. See [LICENSE](LICENSE). The models under `assets/models/` include
+the upstream coach bogie and wheelset exported together as
+`train-coach-gear.glb`. The tender stores its three wheel transforms as
+ordinary nodes because the loader does not support `EXT_mesh_gpu_instancing`.
 
 ## Documentation
 

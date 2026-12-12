@@ -1,9 +1,5 @@
-//! The visible train: a Brunswick-green 4-6-0, tender and five crimson
-//! coaches, assembled from Bevy primitives in the reference's proportions.
-//!
-//! The detailed upstream models (lathes, mouldings, true slider-crank motion)
-//! become a stylised low-poly interpretation; the consist, colours and
-//! silhouettes follow the original.
+//! Vehicle roots for the exported models and the optional primitive train.
+//! The GLBs use the livery and motion plugins.
 
 use bevy::prelude::*;
 
@@ -52,7 +48,7 @@ pub struct VehicleRoot {
 
 pub fn setup_materials(
     materials: &mut Assets<StandardMaterial>,
-    asset_server: &AssetServer,
+    decals: Handle<Image>,
 ) -> TrainMaterials {
     let green = simple(materials, lin(0x2c4d3b), 0.1, 0.55);
     let black = simple(materials, lin(0x1b1a19), 0.2, 0.6);
@@ -82,7 +78,6 @@ pub fn setup_materials(
     });
     let coal = simple(materials, lin(0x171514), 0.0, 0.9);
     let red = simple(materials, lin(0x7a2018), 0.0, 0.6);
-    let decals = asset_server.load("textures/train-decals.png");
     let mut decal = |rect: (f32, f32, f32, f32)| {
         materials.add(StandardMaterial {
             base_color_texture: Some(decals.clone()),

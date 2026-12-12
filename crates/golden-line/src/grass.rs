@@ -231,6 +231,7 @@ fn setup(
             RenderAssetUsages::RENDER_WORLD,
         )
         .expect("grass noise"),
+        crate::app::Sheet::Data,
     );
     let sheet = NoiseSheet(noise_image.data.clone().unwrap_or_default());
     let noise = images.add(noise_image);

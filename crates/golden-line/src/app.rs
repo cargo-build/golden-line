@@ -19,7 +19,7 @@ use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::render::view::DebandDither;
-use bevy::render::view::screenshot::Screenshot;
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
 use bevy::window::{ExitCondition, WindowResolution};
 use bevy::winit::{UpdateMode, WinitPlugin, WinitSettings};
@@ -91,6 +91,7 @@ pub struct Ride {
     /// The eye's exposure, 1 in daylight and up to [`EYE_OPEN`] after a stay in
     /// the dark of a tunnel.
     pub eye: f32,
+    pub interior_lamps: f32,
 }
 
 /// Exposure multiplier of an eye used to the dark.
@@ -110,6 +111,7 @@ impl Default for Ride {
             look_yaw: 0.0,
             look_pitch: 0.0,
             eye: 0.0,
+            interior_lamps: 0.0,
         }
     }
 }
@@ -151,6 +153,7 @@ pub struct CameraRig;
 #[derive(Component)]
 struct CabinLamp {
     mode: CameraMode,
+    flux: f32,
 }
 
 #[derive(Resource)]
@@ -189,6 +192,11 @@ pub fn run() {
     if capture {
         app.add_plugins(
             DefaultPlugins
+                .set(bevy::render::RenderPlugin {
+                    synchronous_pipeline_compilation: true,
+                    ..default()
+                })
+                .set(crate::livery::gltf_plugin())
                 .set(WindowPlugin {
                     primary_window: None,
                     exit_condition: ExitCondition::DontExit,
@@ -204,6 +212,7 @@ pub fn run() {
     } else {
         app.add_plugins(
             DefaultPlugins
+                .set(crate::livery::gltf_plugin())
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         name: Some("golden-line".into()),
@@ -233,11 +242,16 @@ pub fn run() {
         crate::ground::GroundPlugin,
         crate::shadows::ShadowReachPlugin,
         crate::trackway::TrackwayPlugin,
+        crate::livery::LiveryPlugin,
+        crate::glazing::GlazingPlugin,
+        crate::motion::MotionPlugin,
+        crate::contact::ContactPlugin,
     ));
     app.add_systems(
         Startup,
         (
             setup,
+            crate::contact::setup,
             crate::hud::setup_hud,
             crate::effects::setup,
             crate::audio::setup,
@@ -350,6 +364,15 @@ fn setup(
     let noise_image = tiling_image(noise_png, "noise sheet");
     let sky_noise = images.add(noise_image.clone());
     let ground_noise = images.add(noise_image.clone());
+    let decals = images.add(filtered_image(
+        include_bytes!("../../../assets/textures/train-decals.png"),
+        "train decals",
+        Sheet::Decals,
+    ));
+    commands.insert_resource(crate::livery::Sheets::new(
+        ground_noise.clone(),
+        decals.clone(),
+    ));
     // The slopes of the ground grain, read the same way as the noise sheet.
     let slopes = images.add(tiling_image(
         include_bytes!(concat!(
@@ -463,7 +486,7 @@ fn setup(
 
     // The train.
     let train_meshes = train::setup_meshes(meshes.as_mut());
-    let train_materials = train::setup_materials(materials.as_mut(), &asset_server);
+    let train_materials = train::setup_materials(materials.as_mut(), decals);
     let mut train = Train::new();
     train.update(&world.track, s_start, 0.0, CRUISE);
     let roots = if std::env::var_os("GOLDEN_LINE_PRIMITIVE_TRAIN").is_some() {
@@ -476,13 +499,14 @@ fn setup(
             p.spawn((
                 PointLight {
                     color: Color::srgb(1.0, 0.46, 0.16),
-                    intensity: 1800.0,
+                    intensity: 0.0,
                     range: 8.0,
                     shadow_maps_enabled: false,
                     ..default()
                 },
                 CabinLamp {
                     mode: CameraMode::Cab,
+                    flux: 1800.0,
                 },
                 Visibility::Hidden,
                 Transform::from_xyz(0.0, 1.9, -5.0),
@@ -494,13 +518,14 @@ fn setup(
             p.spawn((
                 PointLight {
                     color: Color::srgb(1.0, 0.72, 0.42),
-                    intensity: 900.0,
+                    intensity: 0.0,
                     range: 9.0,
                     shadow_maps_enabled: false,
                     ..default()
                 },
                 CabinLamp {
                     mode: CameraMode::Interior,
+                    flux: 9.0,
                 },
                 Visibility::Hidden,
                 Transform::from_xyz(1.05, 1.65, 0.15),
@@ -508,13 +533,14 @@ fn setup(
             p.spawn((
                 PointLight {
                     color: Color::srgb(1.0, 0.78, 0.5),
-                    intensity: 500.0,
+                    intensity: 0.0,
                     range: 7.0,
                     shadow_maps_enabled: false,
                     ..default()
                 },
                 CabinLamp {
                     mode: CameraMode::Interior,
+                    flux: 5.0,
                 },
                 Visibility::Hidden,
                 Transform::from_xyz(0.0, 2.7, -4.0),
@@ -801,6 +827,7 @@ pub(crate) fn simulate(
 
     let shot_pose = shots::pose(&world.0, &train, &ride, &mut shot, dt);
     let in_bore = shots::inside_tunnel(&world.0, shot_pose.position);
+    ride.interior_lamps = tod.params.lamps.max(in_bore * 0.9);
     if tod.wants_new_day() && in_bore > 0.9 {
         tod.new_day();
     }
@@ -1076,39 +1103,50 @@ fn update_environment(
     image.data = fresh.data;
 }
 
-/// A box-filtered mip chain under a data texture, stored the way the renderer
-/// uploads it: every level after the base, largest first. Colour is averaged
-/// by alpha, as the reference does, so a transparent texel never darkens the
-/// edge it borders. Returns the level count; `max_levels` caps the chain.
-fn mip_chain(data: &mut Vec<u8>, base_w: u32, base_h: u32, max_levels: u32) -> u32 {
-    let mut levels = 1u32;
-    while levels < max_levels && (base_w >> levels) > 0 && (base_h >> levels) > 0 {
-        levels += 1;
-    }
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Sheet {
+    Data,
+    Cutout,
+    Decals,
+}
+
+/// RGBA data sheets have four independent channels. Only a cutout uses
+/// the fourth channel to weight colours at the edge of a visible texel.
+fn mip_chain(data: &mut Vec<u8>, base_w: u32, base_h: u32, max_levels: u32, sheet: Sheet) -> u32 {
+    let levels = (base_w.max(base_h).ilog2() + 1).min(max_levels);
+    let linear = std::array::from_fn::<_, 256, _>(|i| Srgba::gamma_function(i as f32 / 255.0));
     let (mut w, mut h) = (base_w, base_h);
     for _ in 1..levels {
+        let previous = data.len() - (w * h * 4) as usize;
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
         let mut mip = vec![0u8; (nw * nh * 4) as usize];
         for y in 0..nh {
             for x in 0..nw {
                 let mut sum = [0u32; 4];
                 let mut weighted = [0u32; 3];
+                let mut radiance = [0.0; 3];
                 for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                     let sx = (x * 2 + dx).min(w - 1);
                     let sy = (y * 2 + dy).min(h - 1);
-                    let o = ((sy * w + sx) * 4) as usize;
+                    let o = previous + ((sy * w + sx) * 4) as usize;
                     let alpha = u32::from(data[o + 3]);
                     for c in 0..3 {
                         sum[c] += u32::from(data[o + c]);
                         weighted[c] += u32::from(data[o + c]) * alpha;
+                        if sheet == Sheet::Decals {
+                            radiance[c] += linear[data[o + c] as usize];
+                        }
                     }
                     sum[3] += alpha;
                 }
                 let t = ((y * nw + x) * 4) as usize;
                 for c in 0..3 {
-                    mip[t + c] = match weighted[c].checked_div(sum[3]) {
-                        Some(colour) => colour as u8,
-                        None => ((sum[c] + 2) / 4) as u8,
+                    mip[t + c] = match (sheet, weighted[c].checked_div(sum[3])) {
+                        (Sheet::Cutout, Some(colour)) => colour as u8,
+                        (Sheet::Decals, _) => (255.0
+                            * Srgba::gamma_function_inverse(radiance[c] * 0.25))
+                        .round() as u8,
+                        _ => ((sum[c] + 2) / 4) as u8,
                     };
                 }
                 mip[t + 3] = ((sum[3] + 2) / 4) as u8;
@@ -1124,15 +1162,24 @@ fn mip_chain(data: &mut Vec<u8>, base_w: u32, base_h: u32, max_levels: u32) -> u
 /// A tiling sheet read the way the reference reads its own: filtered, with a
 /// mip chain and 8x anisotropy, so its grain keeps its far levels from shimmering.
 fn tiling_image(png: &[u8], sheet: &'static str) -> Image {
+    filtered_image(png, sheet, Sheet::Data)
+}
+
+fn filtered_image(png: &[u8], label: &'static str, sheet: Sheet) -> Image {
+    let addressing = if sheet == Sheet::Decals {
+        ImageAddressMode::ClampToEdge
+    } else {
+        ImageAddressMode::Repeat
+    };
     with_mips(
         Image::from_buffer(
             png,
             ImageType::Extension("png"),
             CompressedImageFormats::NONE,
-            false,
+            sheet == Sheet::Decals,
             ImageSampler::Descriptor(ImageSamplerDescriptor {
-                address_mode_u: ImageAddressMode::Repeat,
-                address_mode_v: ImageAddressMode::Repeat,
+                address_mode_u: addressing,
+                address_mode_v: addressing,
                 mag_filter: ImageFilterMode::Linear,
                 min_filter: ImageFilterMode::Linear,
                 mipmap_filter: ImageFilterMode::Linear,
@@ -1141,14 +1188,15 @@ fn tiling_image(png: &[u8], sheet: &'static str) -> Image {
             }),
             RenderAssetUsages::RENDER_WORLD,
         )
-        .expect(sheet),
+        .expect(label),
+        sheet,
     )
 }
 
-pub(crate) fn with_mips(mut image: Image) -> Image {
+pub(crate) fn with_mips(mut image: Image, sheet: Sheet) -> Image {
     let (w, h) = (image.width(), image.height());
     if let Some(data) = image.data.as_mut() {
-        image.texture_descriptor.mip_level_count = mip_chain(data, w, h, u32::MAX);
+        image.texture_descriptor.mip_level_count = mip_chain(data, w, h, u32::MAX, sheet);
     }
     image
 }
@@ -1169,7 +1217,7 @@ pub(crate) fn with_coverage_mips<const N: usize>(
     let Some(data) = image.data.as_mut() else {
         return image;
     };
-    let levels = mip_chain(data, base_w as u32, base_h as u32, levels) as usize;
+    let levels = mip_chain(data, base_w as u32, base_h as u32, levels, Sheet::Cutout) as usize;
     let cut = cutoff * 255.0;
     let size = |level: usize| ((base_w >> level).max(1), (base_h >> level).max(1));
     let mut offsets = Vec::with_capacity(levels + 1);
@@ -1254,8 +1302,6 @@ struct CapturePlan {
     after: f32,
     target: Option<Handle<Image>>,
     timer: f32,
-    taken: bool,
-    exiting: bool,
 }
 
 /// Decode the upstream foliage data sheet (R luminance, G yellowness, B twig)
@@ -1306,8 +1352,15 @@ fn decode_foliage() -> Image {
 }
 
 /// The lamps of the cab and of the saloon light their own interior only.
-fn cabin_lamps(ride: Res<Ride>, mut lamps: Query<(&CabinLamp, &mut Visibility)>) {
-    for (lamp, mut visibility) in &mut lamps {
+fn cabin_lamps(ride: Res<Ride>, mut lamps: Query<(&CabinLamp, &mut Visibility, &mut PointLight)>) {
+    for (lamp, mut visibility, mut light) in &mut lamps {
+        // The firebox burns all day. Saloon lamps follow dusk and tunnels.
+        light.intensity = lamp.flux
+            * if lamp.mode == CameraMode::Cab {
+                1.0
+            } else {
+                ride.interior_lamps
+            };
         *visibility = if ride.mode == lamp.mode {
             Visibility::Visible
         } else {
@@ -1347,8 +1400,6 @@ fn setup_capture(mut commands: Commands, target: Option<Res<CaptureTarget>>) {
             .unwrap_or(15.0),
         target: target.map(|target| target.0.clone()),
         timer: 0.0,
-        taken: false,
-        exiting: false,
     });
 }
 
@@ -1357,30 +1408,28 @@ fn debug_capture(
     ride: Res<Ride>,
     mut plan: ResMut<CapturePlan>,
     mut commands: Commands,
-    mut exit: MessageWriter<AppExit>,
 ) {
-    let Some(path) = plan.path.clone() else {
+    if plan.path.is_none() {
         return;
-    };
+    }
     plan.timer += time.delta_secs();
-    let after = plan.after;
-    if !plan.taken && plan.timer > after && FREEZE.is_none_or(|at| ride.time >= at) {
-        info!("Capture at {:.3} s, front {:.2} m", ride.time, ride.s_front);
-        info!("taking screenshot after {:.1}s", plan.timer);
-        plan.taken = true;
-        plan.timer = 0.0;
-        let screenshot = match &plan.target {
-            Some(target) => Screenshot::image(target.clone()),
-            None => Screenshot::primary_window(),
-        };
-        commands
-            .spawn(screenshot)
-            .observe(bevy::render::view::screenshot::save_to_disk(path));
+    if plan.timer <= plan.after || FREEZE.is_some_and(|at| ride.time < at) {
+        return;
     }
-    if plan.taken && !plan.exiting && plan.timer > 4.0 {
-        plan.exiting = true;
-        exit.write(AppExit::Success);
-    }
+    let Some(path) = plan.path.take() else { return };
+    info!("Capture at {:.3} s, front {:.2} m", ride.time, ride.s_front);
+    let screenshot = match plan.target.take() {
+        Some(target) => Screenshot::image(target),
+        None => Screenshot::primary_window(),
+    };
+    // GPU readback can outlive an arbitrary delay on a busy adapter.
+    let mut save = save_to_disk(path);
+    commands.spawn(screenshot).observe(
+        move |event: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
+            save(event);
+            exit.write(AppExit::Success);
+        },
+    );
 }
 
 // Keep the module's imports and helper functions explicit for the future
@@ -1401,6 +1450,32 @@ fn town_ahead(world: &World, s_front: f32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smallest_mip_covers_the_entire_sheet() {
+        let mut pixels = (0..16)
+            .flat_map(|i| [if i < 8 { 0 } else { 200 }, 0, 0, 255])
+            .collect::<Vec<_>>();
+        assert_eq!(mip_chain(&mut pixels, 4, 4, 3, Sheet::Cutout), 3);
+        assert_eq!(&pixels[pixels.len() - 4..], &[100, 0, 0, 255]);
+    }
+
+    #[test]
+    fn lettering_filters_in_linear_light() {
+        let mut pixels = vec![255, 255, 255, 255, 0, 0, 0, 0];
+        mip_chain(&mut pixels, 2, 1, 7, Sheet::Decals);
+        assert_eq!(pixels[8..], [188, 188, 188, 128]);
+    }
+
+    #[test]
+    fn data_and_cutouts_filter_independent_and_coverage_channels() {
+        let mut data = vec![200, 0, 0, 255, 0, 0, 0, 0];
+        let mut cutout = data.clone();
+        assert_eq!(mip_chain(&mut data, 2, 1, 7, Sheet::Data), 2);
+        mip_chain(&mut cutout, 2, 1, 7, Sheet::Cutout);
+        assert_eq!(data[8..], [100, 0, 0, 128]);
+        assert_eq!(cutout[8..], [200, 0, 0, 128]);
+    }
 
     #[test]
     fn frozen_ride_stops_on_the_requested_frame() {
@@ -1461,7 +1536,11 @@ mod tests {
         app.init_resource::<Ride>().add_systems(Update, cabin_lamps);
         let lamps = [Cab, Interior].map(|mode| {
             app.world_mut()
-                .spawn((CabinLamp { mode }, Visibility::Hidden))
+                .spawn((
+                    CabinLamp { mode, flux: 9.0 },
+                    PointLight::default(),
+                    Visibility::Hidden,
+                ))
                 .id()
         });
         for mode in [Drone, Cab, Interior, Trackside] {
@@ -1471,5 +1550,23 @@ mod tests {
                 lamps.map(|lamp| app.world().get::<Visibility>(lamp) == Some(&Visibility::Visible));
             assert_eq!(lit, [mode == Cab, mode == Interior]);
         }
+        assert_eq!(
+            app.world()
+                .get::<PointLight>(lamps[1])
+                .expect("saloon")
+                .intensity,
+            0.0
+        );
+        app.world_mut().resource_mut::<Ride>().interior_lamps = 0.9;
+        app.update();
+        assert!(
+            (app.world()
+                .get::<PointLight>(lamps[1])
+                .expect("saloon")
+                .intensity
+                - 8.1)
+                .abs()
+                < 1e-5
+        );
     }
 }
