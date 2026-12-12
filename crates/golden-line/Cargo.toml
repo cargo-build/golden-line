@@ -8,5 +8,9 @@ repository.workspace = true
 [dependencies]
 bevy = { version = "0.20.1", features = ["wav"] }
 
+[dev-dependencies]
+# Reads the fixtures borrowed from the upstream build.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
 [lints]
 workspace = true

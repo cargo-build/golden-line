@@ -235,23 +235,62 @@ pub fn persistent(world: &World, ride: &Ride, state: &mut ShotState) -> bool {
     }
 }
 
-fn keyed(keys: &[(f32, [f32; 7])], x: f32) -> [f32; 7] {
+/// Cubic Hermite interpolation with Catmull-Rom slopes for unequal key spacing.
+fn keyed<const N: usize>(keys: &[(f32, [f32; N])], x: f32) -> [f32; N] {
     let last = keys.len() - 1;
-    let t = clamp(x, keys[0].0, keys[last].0);
-    let mut i = 0;
-    while i < last - 1 && t > keys[i + 1].0 {
-        i += 1;
+    let t = x.clamp(keys[0].0, keys[last].0);
+    let i = keys
+        .partition_point(|(at, _)| *at < t)
+        .saturating_sub(1)
+        .min(last - 1);
+    let (a, b) = (keys[i], keys[i + 1]);
+    let span = b.0 - a.0;
+    let u = (t - a.0) / span;
+    let u2 = u * u;
+    let u3 = u2 * u;
+    std::array::from_fn(|c| {
+        let start = if i > 0 {
+            let prev = keys[i - 1];
+            (b.1[c] - prev.1[c]) / (b.0 - prev.0) * span
+        } else {
+            0.0
+        };
+        let end = if i + 1 < last {
+            let next = keys[i + 2];
+            (next.1[c] - a.1[c]) / (next.0 - a.0) * span
+        } else {
+            b.1[c] - a.1[c]
+        };
+        (2.0 * u3 - 3.0 * u2 + 1.0) * a.1[c]
+            + (u3 - 2.0 * u2 + u) * start
+            + (-2.0 * u3 + 3.0 * u2) * b.1[c]
+            + (u3 - u2) * end
+    })
+}
+
+const EXIT_EYE: [(f32, [f32; 2]); 8] = [
+    (-100.0, [1.2, 0.0]),
+    (-14.0, [1.24, 0.05]),
+    (6.0, [1.65, 0.35]),
+    (22.0, [2.85, 1.0]),
+    (36.0, [2.5, 0.92]),
+    (56.0, [1.76, 0.55]),
+    (84.0, [1.36, 0.35]),
+    (150.0, [1.1, 0.2]),
+];
+
+impl ShotState {
+    pub fn exit_light(&self, ride: &Ride, lamps: f32) -> (f32, f32) {
+        if ride.mode == CameraMode::Tunnel
+            && let Some(s) = self.tunnel_exit
+        {
+            let [exposure, glare] = keyed(&EXIT_EYE, ride.s_front - s);
+            let daylight = 1.0 - 0.8 * lamps;
+            ((exposure - 1.0) * daylight, glare.max(0.0) * daylight)
+        } else {
+            (0.0, 0.0)
+        }
     }
-    let p1 = keys[i];
-    let p2 = keys[i + 1];
-    let span = p2.0 - p1.0;
-    let u = if span == 0.0 { 0.0 } else { (t - p1.0) / span };
-    let u = smootherstep(0.0, 1.0, u);
-    let mut out = [0.0f32; 7];
-    for c in 0..7 {
-        out[c] = lerp(p1.1[c], p2.1[c], u);
-    }
-    out
 }
 
 const EXIT_KEYS: [(f32, [f32; 7]); 11] = [
@@ -533,22 +572,32 @@ fn tunnel_pose(world: &World, train: &Train, ride: &Ride, state: &mut ShotState)
         high = lerp(high, 4.6, settle);
     }
     let mut position = train.point_along(world, exit_s + ahead, 0.0, side, high);
-    let target = train.point_along(world, exit_s + aim_ahead, 0.0, aim_side, aim_high);
-    if !world
-        .terrain
-        .line_state_at(world.track.z_of_s_at(exit_s + ahead))
-        .tunnel
-    {
+    let mut target = train.point_along(world, exit_s + aim_ahead, 0.0, aim_side, aim_high);
+    let near = smoothstep(34.0, 9.0, ahead - past)
+        * smoothstep(-6.0, 14.0, past)
+        * (ride.speed / 18.0).min(1.0);
+    let seed = crate::core::Rng::new(2).range_f64(0.0, 100.0);
+    let noise = |rate: f64, lane: f64| {
+        world.noise.noise2_f64(
+            f64::from(ride.mode_time) * rate,
+            (seed + lane) * 57.31 + 0.5,
+        ) as f32
+    };
+    position.x += 0.01 * (0.35 + near) * noise(6.1, 0.0) + 0.009 * near * noise(17.0, 4.0);
+    position.y += 0.012 * (0.35 + near) * noise(7.7, 1.0) + 0.01 * near * noise(19.0, 5.0);
+    target.y += 0.025 * (0.3 + near) * noise(5.3, 2.0) + 0.026 * near * noise(15.0, 6.0);
+    let roll = 0.0022 * (0.3 + near) * noise(4.1, 3.0);
+    if !world.terrain.line_state_at(position.z).tunnel {
         let floor = world.terrain.height(position.x, position.z, false) + 0.7;
-        if position.y < floor + 1.5 {
-            position.y = floor;
+        let over = position.y - floor;
+        if over < 1.5 {
+            position.y = floor + (over * 6.0).exp().ln_1p() / 6.0;
         }
     }
-    let near = smoothstep(34.0, 9.0, ahead - past) * smoothstep(-6.0, 14.0, past);
     ShotPose {
-        position: position + Vec3::new(0.0, near * 0.01 * (ride.time * 19.0).sin(), 0.0),
-        target: target + Vec3::new(0.0, near * 0.02 * (ride.time * 15.0).sin(), 0.0),
-        up: Vec3::Y,
+        position,
+        target,
+        up: Quat::from_axis_angle((position - target).normalize(), roll) * Vec3::Y,
         fov: lens,
         interior: false,
     }
@@ -569,15 +618,24 @@ fn cab_pose(train: &Train) -> ShotPose {
 
 /// Is a point inside a tunnel bore? Used to decide when a new day may start.
 pub fn inside_tunnel(world: &World, position: Vec3) -> f32 {
+    tunnel_light(world, position).0
+}
+
+/// Light spilling through the portal reaches the train before the eye closes.
+pub fn tunnel_light(world: &World, position: Vec3) -> (f32, f32) {
     let state = world.terrain.line_state_at(position.z);
     if !state.tunnel {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let dx = (position.x - world.track.x_at(position.z)).abs();
     let dy = position.y - world.track.y_at(position.z);
     if dx > 6.2 || dy > TUNNEL_CROWN + 0.5 {
-        return 0.0;
+        return (0.0, 0.0);
     }
-    let (a, b) = state.span.unwrap_or((0.0, 0.0));
-    smoothstep(0.0, 34.0, (position.z - a).min(b - position.z))
+    let (a, b) = state.span.expect("tunnel boundaries");
+    let darkness = smoothstep(0.0, 24.0, position.z - a).min(smoothstep(-0.6, 1.8, b - position.z));
+    (
+        smoothstep(0.0, 34.0, (position.z - a).min(b - position.z)),
+        darkness,
+    )
 }

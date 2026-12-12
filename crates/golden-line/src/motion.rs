@@ -10,7 +10,7 @@ use crate::consist::{Train, VehicleKind};
 use crate::livery::VehiclePaint;
 use crate::train::VehicleRoot;
 
-pub(crate) const DRIVER: f32 = 0.97;
+pub(crate) const DRIVER: f32 = crate::consist::DRIVER_RADIUS as f32;
 pub(crate) const LEADING: f32 = 0.48;
 pub(crate) const TENDER: f32 = 0.62;
 pub(crate) const TENDER_SPACING: f32 = 2.25;
@@ -65,25 +65,47 @@ fn bind_parts(
             }
             "loco-fireman" => Part::Fireman,
             "connecting-rod" => {
-                // Both sides use identical node names. Each exported assembly
-                // groups coupling, connecting rod and crosshead in that order.
                 let phase = if pose.translation.x > 0.0 {
                     0.0
                 } else {
                     FRAC_PI_2
                 };
-                let siblings = children.get(parent.parent()).expect("rod assembly parent");
-                let group = siblings
-                    .windows(3)
-                    .find(|group| group[1] == entity)
-                    .expect("connecting rod between coupling and crosshead");
-                commands.entity(group[0]).insert(Part::Coupling(phase));
-                commands.entity(group[2]).insert(Part::Crosshead(phase));
+                // Both sides share names. Match the two joints in the exported
+                // pose so reordering or inserting nodes cannot swap assemblies.
+                let pin = pose.translation.yz() - Vec2::new(DRIVER, MAIN_AXLE);
+                let slide = Vec2::new(
+                    DRIVER,
+                    pose.translation.z + (MAIN_ROD.powi(2) - pin.x.powi(2)).sqrt(),
+                );
+                let joint = |label: &str, at: Vec2| {
+                    children.get(parent.parent()).ok()?.iter().find(|&child| {
+                        nodes.get(child).is_ok_and(|(_, child_name, pose, _)| {
+                            child_name.as_str() == label
+                                && pose.translation.yz().abs_diff_eq(at, 1e-4)
+                        })
+                    })
+                };
+                let (Some(coupling), Some(crosshead)) =
+                    (joint("coupling-rod", pin), joint("crosshead", slide))
+                else {
+                    warn!("Incomplete rod assembly at {:?}", pose.translation);
+                    continue;
+                };
+                commands.entity(coupling).insert(Part::Coupling(phase));
+                commands.entity(crosshead).insert(Part::Crosshead(phase));
                 Part::Connecting(phase)
             }
             _ => continue,
         };
         commands.entity(entity).insert(part);
+    }
+}
+
+fn coach_wheel(index: usize, bogie: usize, axle: usize) -> Part {
+    let k = (index - 2) * 4 + bogie * 2 + axle;
+    Part::Wheel {
+        radius: COACH_WHEEL,
+        phase: k as f32 * 0.83,
     }
 }
 
@@ -112,15 +134,11 @@ fn spawn_bogies(
                 ))
                 .with_children(|bogie| {
                     for (j, z) in AXLE_OFFSETS.into_iter().enumerate() {
-                        let k = (index - 2) * 4 + i * 2 + j;
                         bogie.spawn((
                             Mesh3d(axle.clone()),
                             MeshMaterial3d(paint.0.clone()),
                             Transform::from_xyz(0.0, COACH_WHEEL, z),
-                            Part::Wheel {
-                                radius: COACH_WHEEL,
-                                phase: k as f32 * 0.83,
-                            },
+                            coach_wheel(index, i, j),
                             NotShadowCaster,
                         ));
                     }
@@ -200,6 +218,104 @@ fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labelled_joints_match_their_rod_even_after_reordering() {
+        let mut app = App::new();
+        app.add_systems(Update, bind_parts);
+        let root = app.world_mut().spawn_empty().id();
+        let mut node = |name: &'static str, at: Vec3| {
+            app.world_mut()
+                .spawn((
+                    Name::new(name),
+                    Transform::from_translation(at),
+                    ChildOf(root),
+                ))
+                .id()
+        };
+        let left = node("connecting-rod", Vec3::new(1.025, 1.270283, -0.79053175));
+        let orphan = node("connecting-rod", Vec3::new(-1.025, DRIVER, MAIN_AXLE));
+        let coupling = node("coupling-rod", Vec3::new(0.0, 0.300283, 0.15946825));
+        let right = node("connecting-rod", Vec3::new(-1.025, 0.81053174, -0.649717));
+        let crosshead = node("crosshead", Vec3::new(0.0, 0.97, 3.347103));
+        node("crosshead", Vec3::new(0.0, 0.97, 3.198181));
+        node("coupling-rod", Vec3::new(0.0, -0.15946825, 0.300283));
+        app.update();
+        let part = |e| app.world().get::<Part>(e);
+        assert!(matches!(part(left), Some(Part::Connecting(0.0))));
+        assert!(matches!(part(coupling), Some(Part::Coupling(0.0))));
+        assert!(matches!(part(right), Some(Part::Connecting(FRAC_PI_2))));
+        assert!(matches!(part(crosshead), Some(Part::Crosshead(FRAC_PI_2))));
+        assert!(part(orphan).is_none());
+    }
+
+    #[test]
+    fn rolling_axles_keep_phase_and_bogies_follow_curved_track() {
+        let world = crate::world::World::new(crate::config::SEED);
+        let mut train = Train::new();
+        let ride = Ride {
+            s_front: world.track.s_of_z_at(1675.0),
+            ..default()
+        };
+        let s = ride.s_front;
+        train.update(&world.track, s, 1.6, ride.speed);
+        let mut app = App::new();
+        app.insert_resource(WorldRes(world.clone()))
+            .insert_resource(train)
+            .insert_resource(ride)
+            .add_systems(Update, (bind_parts, animate).chain());
+        let root = app.world_mut().spawn_empty().id();
+        let tender = [2.25, 0.0, -2.25].map(|z| {
+            app.world_mut()
+                .spawn((
+                    Name::new("tender-wheel"),
+                    Transform::from_xyz(0.0, 0.62, z),
+                    ChildOf(root),
+                ))
+                .id()
+        });
+        let mut bogies = Vec::new();
+        let mut wheels = Vec::new();
+        for index in 2..7 {
+            for (i, pivot) in [3.4, 16.6].into_iter().enumerate() {
+                let id = app
+                    .world_mut()
+                    .spawn((Part::Bogie { index, pivot }, Transform::default()))
+                    .id();
+                bogies.push((index, pivot, id));
+                for j in 0..2 {
+                    wheels.push(
+                        app.world_mut()
+                            .spawn((coach_wheel(index, i, j), Transform::default()))
+                            .id(),
+                    );
+                }
+            }
+        }
+        app.update();
+        let pose = |id| *app.world().get::<Transform>(id).expect("animated pose");
+        for (i, id) in tender.into_iter().enumerate() {
+            let expected = Quat::from_rotation_x(s / 0.62 + i as f32 * 1.9);
+            assert!(pose(id).rotation.abs_diff_eq(expected, 1e-6));
+        }
+        for (i, id) in wheels.into_iter().enumerate() {
+            let expected = Quat::from_rotation_x(s / 0.5 + i as f32 * 0.83);
+            assert!(pose(id).rotation.abs_diff_eq(expected, 1e-6));
+        }
+        let train = app.world().resource::<Train>();
+        let mut curved = false;
+        for (index, pivot, id) in bogies {
+            let body = &train.vehicles[index];
+            let frame = world.track.frame_at(s - body.front - pivot);
+            let gear = pose(id);
+            let centre = body.pose.transform_point(gear.translation);
+            assert!(centre.abs_diff_eq(Vec3::new(frame.x, frame.y, frame.z), 0.0002));
+            let forward = body.pose.rotation * gear.rotation * Vec3::Z;
+            assert!(forward.abs_diff_eq(Vec3::new(frame.tx, frame.ty, frame.tz), 1e-5));
+            curved |= forward.distance(body.pose.rotation * Vec3::Z) > 0.001;
+        }
+        assert!(curved, "the fixture must exercise a curve");
+    }
 
     #[test]
     fn connecting_rod_reaches_crosshead_at_every_phase() {

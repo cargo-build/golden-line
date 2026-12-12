@@ -19,10 +19,11 @@ pub enum VehicleKind {
 }
 
 #[derive(Clone, Copy, Debug)]
+/// A vehicle's dimensions as the reference's doubles; the steam places itself by them.
 pub struct VehicleSpec {
-    pub length: f32,
-    pub pivot_front: f32,
-    pub pivot_rear: f32,
+    pub length: f64,
+    pub pivot_front: f64,
+    pub pivot_rear: f64,
 }
 
 pub fn spec(kind: VehicleKind) -> VehicleSpec {
@@ -56,6 +57,31 @@ pub const CONSIST: [VehicleKind; 7] = [
 ];
 
 pub const TRAIN_LENGTH: f32 = 13.6 + 7.4 + 5.0 * 20.0 + 6.0 * GAP;
+
+/// Points on the engine, in the locomotive's local frame. The model puts its
+/// chimney, valves, whistle and cylinders exactly here; the steam reads them.
+#[derive(Clone, Copy, Debug)]
+pub struct LocoAnchors {
+    /// The top lip of the chimney.
+    pub chimney: [f64; 3],
+    pub safety_valves: [f64; 3],
+    /// One either side, the sun side first.
+    pub cylinder_cocks: [[f64; 3]; 2],
+    pub headlamp: [f64; 3],
+    /// The firebox light inside the cab.
+    pub cab_glow: [f64; 3],
+}
+
+pub const LOCO_ANCHORS: LocoAnchors = LocoAnchors {
+    chimney: [0.0, 4.12, 4.85],
+    safety_valves: [0.0, 3.98, -0.9],
+    cylinder_cocks: [[1.12, 0.55, 5.3], [-1.12, 0.55, 5.3]],
+    headlamp: [0.0, 1.95, 6.85],
+    cab_glow: [0.0, 2.45, -4.9],
+};
+
+/// The driving wheel radius: four exhaust beats to every revolution.
+pub const DRIVER_RADIUS: f64 = 0.97;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pose {
@@ -105,12 +131,12 @@ impl Train {
                 index,
                 kind: *kind,
                 front: offset,
-                length: s.length,
-                pivot_front: s.pivot_front,
-                pivot_rear: s.pivot_rear,
+                length: s.length as f32,
+                pivot_front: s.pivot_front as f32,
+                pivot_rear: s.pivot_rear as f32,
                 pose: Pose::default(),
             });
-            offset += s.length + GAP;
+            offset += s.length as f32 + GAP;
         }
         Self {
             vehicles,

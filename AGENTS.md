@@ -3,7 +3,7 @@
 A native Rust/Bevy rewrite of the upstream Three.js ride `starknightt/golden-line`:
 an endless procedural steam-train journey with five cinematic cameras, a
 director mode, time of day, HUD and synthesised ambient sound. It is a
-structural port with simplified vegetation, water, steam and audio; it is not a
+structural port with simplified vegetation, water and audio; it is not a
 pixel-identical reproduction.
 
 **Stack:** Rust 2024, Bevy 0.20 (`wav` feature only), a single binary crate and
@@ -20,7 +20,8 @@ the [documentation](doc/README.md).
   repository. Issues, task records, declarations, maps and evidence belong to
   the wrapper that holds this repository under its `repos/`; write work
   records there, not here.
-- Test fixtures are fictional, and no test reaches a production service.
+- Test fixtures are fictional or borrowed from the upstream build, and no test
+  reaches a production service.
 
 ## Version control
 

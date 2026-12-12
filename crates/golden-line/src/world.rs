@@ -12,6 +12,7 @@ pub struct World {
     pub layout: Arc<Layout>,
     pub track: Arc<Track>,
     pub terrain: Terrain,
+    pub noise: Noise,
 }
 
 impl World {
@@ -24,6 +25,7 @@ impl World {
             layout,
             track,
             terrain,
+            noise,
         })
     }
 }

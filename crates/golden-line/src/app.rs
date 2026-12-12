@@ -44,6 +44,10 @@ pub struct WorldRes(pub Arc<World>);
 #[derive(Resource)]
 pub struct RenderOrigin(pub f32);
 
+fn snapped_origin(z: f32) -> f32 {
+    (z / ORIGIN_STEP).floor() * ORIGIN_STEP
+}
+
 /// The sky as the view's environment map, filtered by the renderer.
 #[derive(Resource)]
 pub struct Environment(pub Handle<Image>);
@@ -91,6 +95,8 @@ pub struct Ride {
     /// The eye's exposure, 1 in daylight and up to [`EYE_OPEN`] after a stay in
     /// the dark of a tunnel.
     pub eye: f32,
+    pub dazzle: f32,
+    pub glare: f32,
     pub interior_lamps: f32,
 }
 
@@ -111,6 +117,8 @@ impl Default for Ride {
             look_yaw: 0.0,
             look_pitch: 0.0,
             eye: 0.0,
+            dazzle: 0.0,
+            glare: 0.0,
             interior_lamps: 0.0,
         }
     }
@@ -130,6 +138,14 @@ pub struct WorldMaterials {
 pub struct Chunks {
     pub loaded: HashMap<i32, Entity>,
     pub pending: HashMap<i32, Entity>,
+}
+
+impl Chunks {
+    fn ready_at(&self, z: f32) -> bool {
+        let from = ((z - 600.0) / CHUNK_LEN).floor() as i32;
+        let to = ((z + 1500.0) / CHUNK_LEN).floor() as i32;
+        (from..=to).all(|i| self.loaded.contains_key(&i))
+    }
 }
 
 #[derive(Component)]
@@ -235,6 +251,7 @@ pub fn run() {
         FilmPlugin,
         crate::grass::GrassPlugin,
         crate::haze::HazePlugin,
+        crate::smoke::SmokePlugin,
     ));
     app.add_plugins((
         MaterialPlugin::<sky::SkyMaterial>::default(),
@@ -253,7 +270,6 @@ pub fn run() {
             setup,
             crate::contact::setup,
             crate::hud::setup_hud,
-            crate::effects::setup,
             crate::audio::setup,
             setup_capture,
         )
@@ -270,7 +286,6 @@ pub fn run() {
             stream_chunks,
             poll_chunks,
             update_sky,
-            crate::effects::update,
             crate::audio::handle,
             crate::hud::update_hud,
             hide_train_proxies,
@@ -299,7 +314,6 @@ fn setup(
     info!("winit settings: {settings:?}");
     let world = World::new(SEED);
     let s_start = world.track.s_of_z_at(START_Z);
-    let origin_z = (world.track.z_of_s_at(s_start) / ORIGIN_STEP).round() * ORIGIN_STEP;
 
     let mode = match std::env::var("GOLDEN_LINE_MODE").as_deref() {
         Ok("trackside") => CameraMode::Trackside,
@@ -323,6 +337,9 @@ fn setup(
         ),
         ..ride
     };
+    // Bridge and tunnel shots can start kilometres from the lake.
+    let s_start = ride.s_front;
+    let origin_z = snapped_origin(world.track.z_of_s_at(s_start));
     commands.insert_resource(ride);
 
     // The sunset preset is the reference's, whose clock reads 0.36 three seconds into the take.
@@ -580,7 +597,7 @@ fn setup(
             ..default()
         }),
         Transform::from_translation(Vec3::new(0.0, 6.0, -20.0)),
-        DebandDither::Enabled,
+        DebandDither::Disabled,
         ContactShadows {
             length: 3.5,
             thickness: 0.55,
@@ -616,6 +633,7 @@ fn setup(
     ));
     if let Some(target) = &capture_target {
         camera_entity.insert(RenderTarget::Image(target.clone().into()));
+        camera_entity.insert(bevy::camera::ShadowLodOrigin);
     }
     let camera = camera_entity.id();
     if let Some(target) = capture_target {
@@ -734,7 +752,7 @@ pub(crate) fn simulate(
     mut shot: ResMut<ShotState>,
     mut director: ResMut<DirectorClock>,
     mut camera: Query<(&mut Transform, &mut Projection), With<CameraRig>>,
-    origin: Res<RenderOrigin>,
+    mut origin: ResMut<RenderOrigin>,
 ) {
     let dt = simulation_step(time.delta_secs(), ride.time, *FREEZE);
     // Input.
@@ -824,9 +842,14 @@ pub(crate) fn simulate(
     }
 
     train.update(&world.0.track, ride.s_front, ride.time, ride.speed);
+    let snapped = snapped_origin(train.vehicles[0].pose.position.z);
+    if snapped != origin.0 {
+        origin.0 = snapped;
+    }
 
     let shot_pose = shots::pose(&world.0, &train, &ride, &mut shot, dt);
-    let in_bore = shots::inside_tunnel(&world.0, shot_pose.position);
+    let (in_bore, dark) = shots::tunnel_light(&world.0, shot_pose.position);
+    (ride.dazzle, ride.glare) = shot.exit_light(&ride, tod.params.lamps);
     ride.interior_lamps = tod.params.lamps.max(in_bore * 0.9);
     if tod.wants_new_day() && in_bore > 0.9 {
         tod.new_day();
@@ -837,7 +860,7 @@ pub(crate) fn simulate(
     let eye_target = if shot_pose.interior {
         (1.0 + in_bore * 2.2) * 1.06
     } else {
-        1.0 + in_bore * (EYE_OPEN - 1.0)
+        1.0 + dark * (EYE_OPEN - 1.0)
     };
     if ride.eye <= 0.0 {
         ride.eye = eye_target;
@@ -862,7 +885,13 @@ pub(crate) fn simulate(
             2.0 * ((shot_pose.fov.to_radians() / 2.0).tan() * (16.0 / 9.0) / aspect).atan();
         *projection = Projection::Perspective(PerspectiveProjection {
             fov: vertical,
-            near: if shot_pose.interior { 0.04 } else { 0.4 },
+            near: if shot_pose.interior {
+                0.04
+            } else if ride.mode == CameraMode::Tunnel {
+                0.3
+            } else {
+                0.4
+            },
             far: 16_000.0,
             ..default()
         });
@@ -894,8 +923,11 @@ fn update_train_transforms(
 
 fn update_chunk_anchors(
     origin: Res<RenderOrigin>,
-    mut anchors: Query<(&ChunkAnchor, &mut Transform), Changed<RenderOrigin>>,
+    mut anchors: Query<(&ChunkAnchor, &mut Transform)>,
 ) {
+    if !origin.is_changed() {
+        return;
+    }
     for (anchor, mut transform) in &mut anchors {
         transform.translation.z = anchor.z0 - origin.0;
     }
@@ -911,10 +943,12 @@ fn stream_chunks(
     let z = world.0.track.z_of_s_at(ride.s_front);
     let from = ((z - 900.0) / CHUNK_LEN).floor() as i32;
     let to = ((z + 2000.0) / CHUNK_LEN).floor() as i32;
-    for index in from..=to {
-        if chunks.loaded.contains_key(&index) || chunks.pending.contains_key(&index) {
-            continue;
-        }
+    let centre = (z / CHUNK_LEN).floor() as i32;
+    let mut needed: Vec<_> = (from..=to)
+        .filter(|i| !chunks.loaded.contains_key(i) && !chunks.pending.contains_key(i))
+        .collect();
+    needed.sort_by_key(|i| (i - centre).abs());
+    for index in needed {
         let z0 = index as f32 * CHUNK_LEN;
         let world = world.0.clone();
         let task = AsyncComputeTaskPool::get().spawn(async move { chunk::build(&world, z0) });
@@ -974,12 +1008,15 @@ fn update_sky(
         (With<SunLight>, Without<sky::SkyDome>),
     >,
     mut dome: Query<&mut Transform, (With<sky::SkyDome>, Without<SunLight>)>,
-    camera: Query<(&GlobalTransform, &Projection), With<CameraRig>>,
+    camera: Query<
+        (&Transform, &Projection),
+        (With<CameraRig>, Without<SunLight>, Without<sky::SkyDome>),
+    >,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut lens: Query<(&mut Film, &mut Bloom), With<CameraRig>>,
 ) {
     let p = &tod.params;
-    let elapsed = time.elapsed_secs();
+    let elapsed = ride.time;
     let pixel = camera
         .single()
         .map(|(_, projection)| {
@@ -993,9 +1030,9 @@ fn update_sky(
     let camera_transform = camera
         .single()
         .map(|(transform, _)| *transform)
-        .unwrap_or(GlobalTransform::IDENTITY);
+        .unwrap_or(Transform::IDENTITY);
     // The painted ridges ring the camera in true world metres.
-    let true_position = camera_transform.translation() + Vec3::Z * origin.0;
+    let true_position = camera_transform.translation + Vec3::Z * origin.0;
     let shifts = sky::ridge_shifts(true_position);
 
     state.timer += time.delta_secs();
@@ -1027,7 +1064,7 @@ fn update_sky(
         light.shadow_maps_enabled = p.sun_elevation > -2.0;
     }
     if let Ok(mut transform) = dome.single_mut() {
-        transform.translation = camera_transform.translation();
+        transform.translation = camera_transform.translation;
     }
     // The reference's hemisphere light: sky colour from above, ground colour
     // from below, at its own intensity. The sky environment itself arrives
@@ -1050,9 +1087,10 @@ fn update_sky(
     let Ok((mut film, mut bloom)) = lens.single_mut() else {
         return;
     };
-    film.exposure = p.exposure * ride.eye;
-    bloom.intensity = 0.2 + open * 0.16;
-    bloom.prefilter.threshold = (1.35 - open * 0.86).max(0.0);
+    film.exposure = p.exposure * ride.eye * (1.0 + ride.dazzle);
+    bloom.intensity = 0.2 + open * 0.16 + ride.glare * 0.4;
+    bloom.prefilter.threshold = (1.35 - open * 0.86 - ride.glare * (1.0 - open) * 0.68).max(0.0);
+    bloom.prefilter.threshold_softness = 0.01 + open * 0.3 + ride.glare * 0.25;
     if let Some(mut lamp) = materials.get_mut(&refs.lamp) {
         lamp.emissive = LinearRgba::rgb(1.0, 0.62, 0.24) * (0.1 + p.lamps * 34.0);
     }
@@ -1067,14 +1105,14 @@ fn update_sky(
 /// The ground follows the hour, the clock and the render origin every frame:
 /// its grain tiles over the true world, so it must not swim when the origin jumps.
 fn update_ground(
-    time: Res<Time>,
+    ride: Res<Ride>,
     tod: Res<TimeOfDay>,
     origin: Res<RenderOrigin>,
     materials: Res<WorldMaterials>,
     mut ground_assets: ResMut<Assets<crate::ground::GroundMaterial>>,
     mut track_assets: ResMut<Assets<crate::trackway::TrackMaterial>>,
 ) {
-    let land = crate::ground::uniforms(&tod.params, time.elapsed_secs(), origin.0);
+    let land = crate::ground::uniforms(&tod.params, ride.time, origin.0);
     if let Some(mut material) = track_assets.get_mut(&materials.track) {
         material.extension.uniforms = crate::trackway::TrackUniforms::of(&land, &tod.params);
     }
@@ -1302,6 +1340,7 @@ struct CapturePlan {
     after: f32,
     target: Option<Handle<Image>>,
     timer: f32,
+    ready_frames: u8,
 }
 
 /// Decode the upstream foliage data sheet (R luminance, G yellowness, B twig)
@@ -1377,7 +1416,7 @@ fn hide_train_proxies(mut commands: Commands, names: Query<(Entity, &Name), Adde
     }
 }
 
-static FREEZE: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
+pub(crate) static FREEZE: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
     std::env::var("GOLDEN_LINE_FREEZE")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -1386,7 +1425,16 @@ static FREEZE: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
 
 fn simulation_step(delta: f32, elapsed: f32, freeze: Option<f32>) -> f32 {
     let dt = delta.min(0.05);
-    freeze.map_or(dt, |at| dt.min((at - elapsed).max(0.0)))
+    // A held take is composed at 60 Hz. Group three ticks per render so
+    // slow GPU readback cannot change the number of simulation steps.
+    freeze.map_or(dt, |at| {
+        if dt > 0.0 {
+            let next = ((elapsed * 20.0).round() + 1.0) / 20.0;
+            (next.min(at) - elapsed).max(0.0)
+        } else {
+            0.0
+        }
+    })
 }
 
 fn setup_capture(mut commands: Commands, target: Option<Res<CaptureTarget>>) {
@@ -1400,12 +1448,15 @@ fn setup_capture(mut commands: Commands, target: Option<Res<CaptureTarget>>) {
             .unwrap_or(15.0),
         target: target.map(|target| target.0.clone()),
         timer: 0.0,
+        ready_frames: 0,
     });
 }
 
 fn debug_capture(
     time: Res<Time>,
     ride: Res<Ride>,
+    chunks: Res<Chunks>,
+    world: Res<WorldRes>,
     mut plan: ResMut<CapturePlan>,
     mut commands: Commands,
 ) {
@@ -1413,7 +1464,14 @@ fn debug_capture(
         return;
     }
     plan.timer += time.delta_secs();
-    if plan.timer <= plan.after || FREEZE.is_some_and(|at| ride.time < at) {
+    if !chunks.ready_at(world.0.track.z_of_s_at(ride.s_front)) {
+        plan.ready_frames = 0;
+        return;
+    }
+    // Mesh extraction, preparation and queueing follow the main-world spawn.
+    plan.ready_frames = plan.ready_frames.saturating_add(1);
+    if plan.ready_frames < 4 || plan.timer <= plan.after || FREEZE.is_some_and(|at| ride.time < at)
+    {
         return;
     }
     let Some(path) = plan.path.take() else { return };
@@ -1485,6 +1543,45 @@ mod tests {
         }
         assert_eq!(elapsed, 3.0);
         assert_eq!(simulation_step(0.25, elapsed, None), 0.05);
+    }
+
+    #[test]
+    fn a_remote_tunnel_start_waits_for_both_sides_of_the_portal() {
+        let mut chunks = Chunks::default();
+        let z = 3221.0;
+        for i in 13..=23 {
+            if i != 16 {
+                chunks.loaded.insert(i, Entity::PLACEHOLDER);
+            }
+        }
+        assert!(!chunks.ready_at(z));
+        chunks.loaded.insert(16, Entity::PLACEHOLDER);
+        assert!(chunks.ready_at(z));
+        assert!(!chunks.ready_at(1675.0));
+    }
+
+    #[test]
+    fn crossing_an_origin_boundary_keeps_loaded_track_with_the_train() {
+        let mut app = App::new();
+        app.insert_resource(RenderOrigin(snapped_origin(2047.0)))
+            .add_systems(Update, update_chunk_anchors);
+        let id = app
+            .world_mut()
+            .spawn((ChunkAnchor { z0: 2000.0 }, Transform::default()))
+            .id();
+        for z in [2047.0, 2048.0, 3072.0, -0.5] {
+            let origin = snapped_origin(z);
+            assert!((0.0..ORIGIN_STEP).contains(&(z - origin)));
+            app.world_mut().resource_mut::<RenderOrigin>().0 = origin;
+            app.update();
+            let anchor = app
+                .world()
+                .get::<Transform>(id)
+                .expect("loaded track")
+                .translation
+                .z;
+            assert_eq!(anchor + origin, 2000.0);
+        }
     }
 
     #[test]

@@ -70,7 +70,7 @@ fn update(
     world: Res<WorldRes>,
     train: Res<Train>,
     origin: Res<RenderOrigin>,
-    camera: Query<(&GlobalTransform, &Projection, &Camera), With<CameraRig>>,
+    camera: Query<(&Transform, &Projection, &Camera), With<CameraRig>>,
     mut mist: ResMut<Mist>,
     mut hazes: Query<&mut Haze, With<CameraRig>>,
 ) {
@@ -92,7 +92,7 @@ fn update(
     mist.valley_base = Some(valley_base);
 
     let p = &tod.params;
-    let eye = transform.translation() + Vec3::Z * origin.0;
+    let eye = transform.translation + Vec3::Z * origin.0;
     let (r, u, f) = (transform.right(), transform.up(), transform.back());
     let (aspect, _) = camera
         .computed
@@ -388,6 +388,7 @@ pub struct HazePlugin;
 impl Plugin for HazePlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "src/", "haze.wesl");
+        bevy::shader::load_shader_library!(app, "aerial.wesl");
         app.add_plugins((
             ExtractComponentPlugin::<Haze>::default(),
             UniformComponentPlugin::<Haze>::default(),

@@ -378,14 +378,15 @@ fn update(
         let half = ring.grid / 2;
         let snap_x = (eye.x / spacing).floor() as i32 - half;
         let snap_z = (eye.z / spacing).floor() as i32 - half;
-        let origin_cells = (origin.0 / spacing).round() as i32;
         for row in 0..ring.grid {
             for col in 0..ring.grid {
                 let gx = snap_x + col;
                 let gz = snap_z + row;
                 let seed = ((gx + 1_048_576) as u32)
                     .wrapping_mul(7919)
-                    .wrapping_add(((gz + origin_cells + 4_194_304) as u32).wrapping_mul(104_729))
+                    // This grid already uses true Z. Applying the origin twice
+                    // would replace every blade when the origin moves.
+                    .wrapping_add(((gz + 4_194_304) as u32).wrapping_mul(104_729))
                     .wrapping_add(ring_index as u32 * 15_485_863);
                 let h1 = hash01(seed);
                 let h2 = hash01(seed.wrapping_add(1));

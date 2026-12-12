@@ -56,7 +56,9 @@ the time of day, `GOLDEN_LINE_CAPTURE_AFTER=<seconds>` changes the delay, and
 `GOLDEN_LINE_BRIDGE_CLOSE=1` places the bridge camera nearer the masonry.
 `GOLDEN_LINE_PRESET=sunset` composes the opening again at sunset,
 `GOLDEN_LINE_FREEZE=<seconds>` holds the ride and crop wind at that moment.
-Capture waits for both the delay and the requested simulation time. For the
+Capture waits for both the delay and the requested simulation time, then
+checks the terrain 600 m behind and 1,500 m ahead. The steam replays at
+60 Hz for a held take. For the
 sunset reference use `GOLDEN_LINE_FREEZE=3.0` and leave `GOLDEN_LINE_TOD` unset.
 `GOLDEN_LINE_DEBUG_CAM=d,up,back,fov,td,tup,tback` puts the lens at metres
 behind the front buffer, sideways and up, looking at a point given the same
@@ -67,7 +69,11 @@ by another job.
 
 `just test` includes parity checks against values produced by the upstream
 JavaScript world: the RNG, the layout opening, track frames at a reference
-point, and terrain heights and field colours around the lake.
+point, and terrain heights and field colours around the lake. The steam
+fixtures under `crates/golden-line/tests/fixtures/` come from the upstream
+build. The opening and crawl replay checks the emitter streams and two
+views. The tunnel replay checks valve, exhaust and portal plumes at five
+times across 228 steps, including their light and draw order.
 
 ## Scope
 
@@ -83,9 +89,13 @@ The cab and saloon lamps are visible to their respective cameras.
 The track and nearby crops receive cascaded sun shadows.
 Wheat, grass and wildflowers stand as instanced clumps in three rings around the lens, with atlas cards
 beyond 150 m; trees mix layered near crowns with distant cards. Water mirrors
-the sky gradient rather than the scene; the steam plume and ambient audio are
-simplified. The viaduct has arches, corbels, buttress refuges and cutwaters,
-but not every upstream masonry course.
+the sky gradient. Ambient audio is simplified. Steam rises from the chimney,
+the drain cocks and the safety valves. A tunnel retains a rolling cloud after
+the locomotive leaves. The renderer combines the upstream puff atlases with
+a 64³ noise volume, a camera-space density field and opacity maps facing the
+sun and sky. The sun map also casts the trail's shadow. The viaduct has
+arches, corbels, buttress refuges and cutwaters, but not every upstream
+masonry course.
 
 ## Assets and license
 

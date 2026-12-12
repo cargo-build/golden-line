@@ -86,16 +86,24 @@ impl Rng {
         Self { state: seed }
     }
 
-    pub fn next_f32(&mut self) -> f32 {
+    pub fn next_f64(&mut self) -> f64 {
         self.state = self.state.wrapping_add(0x6d2b_79f5);
         let mut t = self.state;
         t = (t ^ (t >> 15)).wrapping_mul(t | 1);
         t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
-        ((t ^ (t >> 14)) as f64 / 4_294_967_296.0) as f32
+        (t ^ (t >> 14)) as f64 / 4_294_967_296.0
+    }
+
+    pub fn next_f32(&mut self) -> f32 {
+        self.next_f64() as f32
     }
 
     pub fn range(&mut self, a: f32, b: f32) -> f32 {
         a + (b - a) * self.next_f32()
+    }
+
+    pub fn range_f64(&mut self, a: f64, b: f64) -> f64 {
+        a + (b - a) * self.next_f64()
     }
 
     pub fn int(&mut self, a: i32, b: i32) -> i32 {
@@ -118,18 +126,63 @@ impl Rng {
     }
 }
 
+/// What the simplex kernel needs from its arithmetic: the world's `f32` and
+/// the steam's `f64`, which must follow the reference's doubles exactly.
+trait Precision:
+    Copy
+    + PartialOrd
+    + std::ops::Add<Output = Self>
+    + std::ops::Sub<Output = Self>
+    + std::ops::Mul<Output = Self>
+{
+    const F2: Self;
+    const G2: Self;
+    const ZERO: Self;
+    const HALF: Self;
+    const ONE: Self;
+    const TWO: Self;
+    const SCALE: Self;
+    const GRAD: [Self; 16];
+    fn floor(self) -> Self;
+    /// The lattice cell's corner, as an index.
+    fn cell(self) -> i32;
+}
+
+macro_rules! precision {
+    ($root:literal, $t:ty) => {
+        impl Precision for $t {
+            const F2: Self = 0.5 * ($root - 1.0);
+            const G2: Self = (3.0 - $root) / 6.0;
+            const ZERO: Self = 0.0;
+            const HALF: Self = 0.5;
+            const ONE: Self = 1.0;
+            const TWO: Self = 2.0;
+            const SCALE: Self = 70.0;
+            const GRAD: [Self; 16] = [
+                1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0,
+                -1.0,
+            ];
+            fn floor(self) -> Self {
+                <$t>::floor(self)
+            }
+            fn cell(self) -> i32 {
+                self as i32
+            }
+        }
+    };
+}
+
+// The world was built with the skew's root cut to eight digits, and keeps it;
+// the doubles take the reference's own Math.sqrt(3), correctly rounded.
+precision!(1.732_050_8, f32);
+precision!(1.732_050_807_568_877_2, f64);
+
 /// Seeded 2D simplex noise plus fractal helpers, as in `src/core/noise.js`.
 #[derive(Clone, Debug)]
 pub struct Noise {
     perm: [u8; 512],
     perm_mod8: [u8; 512],
 }
-
-const F2: f32 = 0.5 * (1.732_050_8 - 1.0);
-const G2: f32 = (3.0 - 1.732_050_8) / 6.0;
-const GRAD: [f32; 16] = [
-    1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0,
-];
 
 impl Noise {
     pub fn new(seed: u32) -> Self {
@@ -151,41 +204,56 @@ impl Noise {
         Self { perm, perm_mod8 }
     }
 
-    pub fn noise2(&self, xin: f32, yin: f32) -> f32 {
-        let s = (xin + yin) * F2;
+    /// One kernel for both precisions: the same operation for operation.
+    fn simplex<T: Precision>(&self, xin: T, yin: T) -> T {
+        let s = (xin + yin) * T::F2;
         let i = (xin + s).floor();
         let j = (yin + s).floor();
-        let t = (i + j) * G2;
+        let t = (i + j) * T::G2;
         let x0 = xin - i + t;
         let y0 = yin - j + t;
-        let (i1, j1) = if x0 > y0 { (1i32, 0i32) } else { (0, 1) };
-        let x1 = x0 - i1 as f32 + G2;
-        let y1 = y0 - j1 as f32 + G2;
-        let x2 = x0 - 1.0 + 2.0 * G2;
-        let y2 = y0 - 1.0 + 2.0 * G2;
-        let ii = (i as i32 & 255) as usize;
-        let jj = (j as i32 & 255) as usize;
-        let mut n = 0.0f32;
-        let a = 0.5 - x0 * x0 - y0 * y0;
-        if a > 0.0 {
+        let (i1, j1) = if x0 > y0 {
+            (T::ONE, T::ZERO)
+        } else {
+            (T::ZERO, T::ONE)
+        };
+        let x1 = x0 - i1 + T::G2;
+        let y1 = y0 - j1 + T::G2;
+        let x2 = x0 - T::ONE + T::TWO * T::G2;
+        let y2 = y0 - T::ONE + T::TWO * T::G2;
+        let ii = (i.cell() & 255) as usize;
+        let jj = (j.cell() & 255) as usize;
+        let mut n = T::ZERO;
+        let a = T::HALF - x0 * x0 - y0 * y0;
+        if a > T::ZERO {
             let g = self.perm_mod8[ii + self.perm[jj] as usize] as usize;
             let a2 = a * a;
-            n += a2 * a2 * (GRAD[g] * x0 + GRAD[g + 1] * y0);
+            n = n + a2 * a2 * (T::GRAD[g] * x0 + T::GRAD[g + 1] * y0);
         }
-        let b = 0.5 - x1 * x1 - y1 * y1;
-        if b > 0.0 {
-            let g =
-                self.perm_mod8[ii + i1 as usize + self.perm[jj + j1 as usize] as usize] as usize;
+        let b = T::HALF - x1 * x1 - y1 * y1;
+        if b > T::ZERO {
+            let g = self.perm_mod8
+                [ii + i1.cell() as usize + self.perm[jj + j1.cell() as usize] as usize]
+                as usize;
             let b2 = b * b;
-            n += b2 * b2 * (GRAD[g] * x1 + GRAD[g + 1] * y1);
+            n = n + b2 * b2 * (T::GRAD[g] * x1 + T::GRAD[g + 1] * y1);
         }
-        let c = 0.5 - x2 * x2 - y2 * y2;
-        if c > 0.0 {
+        let c = T::HALF - x2 * x2 - y2 * y2;
+        if c > T::ZERO {
             let g = self.perm_mod8[ii + 1 + self.perm[jj + 1] as usize] as usize;
             let c2 = c * c;
-            n += c2 * c2 * (GRAD[g] * x2 + GRAD[g + 1] * y2);
+            n = n + c2 * c2 * (T::GRAD[g] * x2 + T::GRAD[g + 1] * y2);
         }
-        70.0 * n
+        T::SCALE * n
+    }
+
+    pub fn noise2(&self, xin: f32, yin: f32) -> f32 {
+        self.simplex(xin, yin)
+    }
+
+    /// The same field in double precision, for work that must follow the reference's doubles.
+    pub fn noise2_f64(&self, xin: f64, yin: f64) -> f64 {
+        self.simplex(xin, yin)
     }
 
     pub fn fbm(&self, x: f32, y: f32, octaves: u32) -> f32 {
@@ -226,6 +294,11 @@ impl Noise {
     pub fn noise1(&self, x: f32, lane: i32) -> f32 {
         self.noise2(x, lane as f32 * 57.31 + 0.5)
     }
+
+    #[inline]
+    pub fn noise1_f64(&self, x: f64, lane: i32) -> f64 {
+        self.noise2_f64(x, lane as f64 * 57.31 + 0.5)
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +320,24 @@ mod tests {
         let expected = [0.787_251_6, 0.178_543_57, 0.495_315_5, 0.231_361_96];
         for value in expected {
             assert!((rng.next_f32() - value).abs() < 1e-6);
+        }
+    }
+
+    /// The kernel serves both precisions: these are the bits the world was built with.
+    #[test]
+    fn simplex_keeps_the_worlds_bits() {
+        let noise = Noise::new(1927);
+        for (x, y, bits) in [
+            (12.34, -5.67, 0x3ee25fa7u32),
+            (-13.6017, 0.5, 0xbe9805e0),
+            (0.0, 0.0, 0x0),
+            (0.9583, 57.81, 0xbe321c22),
+            (0.95714283, 743.53, 0xbd94c9fe),
+            (-2.0, 4107.152, 0x3f174883),
+            (99.5, -0.5, 0x3eeca251),
+            (0.0416667, 3998.4, 0x3f2e1aea),
+        ] {
+            assert_eq!(noise.noise2(x, y).to_bits(), bits, "at ({x}, {y})");
         }
     }
 
