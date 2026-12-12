@@ -5,9 +5,10 @@ use crate::core::{clamp, lerp, lin, smoothstep};
 use crate::grass::{GROUND_COLS, GROUND_HALF_D, GROUND_ROW_STEP};
 use crate::terrain::Biome;
 use crate::world::World;
+use bevy::mesh::{Mesh, VertexAttributeValues};
 
 /// Height, crop masks, field and albedo on a regular strip along the line,
-/// read by the crop's placement: 1 m across, one row every 2.5 m.
+/// read by the crop's placement: 1 m across, one row every 2 m.
 pub struct GroundGrid {
     pub z0: f32,
     /// Line centre at each row.
@@ -82,7 +83,8 @@ impl GroundGrid {
         let bilinear = |k: usize| lerp(lerp(a[k], b[k], fc), lerp(c[k], d[k], fc), fr);
         let kind_tint = if fr > 0.5 { c[3] } else { a[3] };
         // The masks ignore steepness, so read it from the heights: bare rock stays bare.
-        let slope = ((b[0] - a[0] + d[0] - c[0]) * 0.5).hypot((c[0] - a[0] + d[0] - b[0]) * 0.2);
+        let slope = ((b[0] - a[0] + d[0] - c[0]) * 0.5)
+            .hypot((c[0] - a[0] + d[0] - b[0]) / (2.0 * GROUND_ROW_STEP));
         Some(GroundCell {
             horizon: bilinear(7),
             lateral,
@@ -97,7 +99,33 @@ impl GroundGrid {
     }
 }
 
-pub(super) fn build(world: &World, z0: f32, horizon: &Horizon) -> GroundGrid {
+/// Match the diagonal in land::triangles. Bilinear heights would leave
+/// roots floating above a fold or buried in a hillside.
+fn surface_height([a, b, c, d]: [f32; 4], u: f32, v: f32) -> f32 {
+    if u + v <= 1.0 {
+        a + (b - a) * u + (c - a) * v
+    } else {
+        d + (c - d) * (1.0 - u) + (b - d) * (1.0 - v)
+    }
+}
+
+fn interval(values: &[f32], x: f32) -> (usize, f32) {
+    let i = values
+        .partition_point(|&v| v <= x)
+        .saturating_sub(1)
+        .min(values.len() - 2);
+    let width = values[i + 1] - values[i];
+    (
+        i,
+        if width > 0.0 {
+            ((x - values[i]) / width).clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+    )
+}
+
+pub(super) fn build(world: &World, z0: f32, horizon: &Horizon, mesh: &Mesh) -> GroundGrid {
     let terrain = &world.terrain;
     let track = &world.track;
     let rows = (CHUNK_LEN / GROUND_ROW_STEP) as usize + 1;
@@ -115,17 +143,30 @@ pub(super) fn build(world: &World, z0: f32, horizon: &Horizon) -> GroundGrid {
         }
     }
     let columns = columns();
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        panic!("terrain mesh must carry float3 positions");
+    };
+    let row_z: Vec<_> = positions
+        .chunks_exact(columns.len())
+        .map(|r| r[0][2])
+        .collect();
+    let lateral: Vec<_> = (0..cols)
+        .map(|i| interval(columns, i as f32 - GROUND_HALF_D))
+        .collect();
     let mut data = Vec::with_capacity(rows * cols);
     let mut row_x = Vec::with_capacity(rows);
     for j in 0..rows {
         let z = z0 + j as f32 * GROUND_ROW_STEP;
+        let (r, v) = interval(&row_z, z - z0);
         let cx = track.x_at(z);
         row_x.push(cx);
         // Rows follow the curving line, so take the sideways drift back out.
         let drift = track.x_at(z + 0.5) - track.x_at(z - 0.5);
         let biome = terrain.biome_at(z);
         let state = terrain.line_state_at(z);
-        for i in 0..cols {
+        for (i, &(c, u)) in lateral.iter().enumerate() {
             let d = -GROUND_HALF_D + i as f32;
             let x = cx + d;
             let row = (j + 1) * cols;
@@ -137,7 +178,8 @@ pub(super) fn build(world: &World, z0: f32, horizon: &Horizon) -> GroundGrid {
                 - gx * drift;
             let slope = (gx * gx + gz * gz).sqrt();
             let ny = 1.0 / (1.0 + slope * slope).sqrt();
-            let ground = ground_material(world, x, z, h, ny, d, biome);
+            // The crop inherits the field albedo before distant canopy darkening.
+            let ground = terrain.material_at(x, z, h, ny, d, biome);
             let forest = terrain.forest_at(x, z, h, slope, d, biome);
             let fld = terrain.field_at(x, z);
             let (mut wheat, mut grass) = (ground.weights[1], ground.weights[0]);
@@ -157,8 +199,11 @@ pub(super) fn build(world: &World, z0: f32, horizon: &Horizon) -> GroundGrid {
             let road = ground.extra[2];
             grass = grass.max(forest * 0.22) * (1.0 - road);
             wheat *= (1.0 - road) * (1.0 - smoothstep(0.1, 0.45, forest));
+            let a = r * columns.len() + c;
+            let b = a + columns.len();
+            let corners = [a, a + 1, b, b + 1].map(|k| positions[k][1]);
             data.push([
-                h,
+                surface_height(corners, u, v),
                 wheat,
                 grass,
                 fld.kind as f32 + fld.tint.min(0.99),
@@ -170,4 +215,12 @@ pub(super) fn build(world: &World, z0: f32, horizon: &Horizon) -> GroundGrid {
         }
     }
     GroundGrid { z0, row_x, data }
+}
+
+#[test]
+fn roots_follow_both_triangles_of_a_folded_cell() {
+    let heights = [0.0, 2.0, 4.0, 0.0];
+    assert_eq!(surface_height(heights, 0.25, 0.25), 1.5);
+    assert_eq!(surface_height(heights, 0.5, 0.5), 3.0);
+    assert_eq!(surface_height(heights, 0.75, 0.5), 2.0);
 }

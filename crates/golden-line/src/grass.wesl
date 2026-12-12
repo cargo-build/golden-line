@@ -1,12 +1,11 @@
 // Wheat, grass and wildflowers around the camera, a port of the reference's
 // BladeMaterial. Each instance is one clump of ribbons turned toward the lens
 // in the vertex stage, never letting a blade fall below about one pixel. The
-// instance matrix is also the clump's record: its columns carry the field
-// (kind and tint), the clump's height, its random stream and its verge share.
+// instance scale and mesh tag carry field, height, random stream and albedo.
 // Lighting is Lambert, a shadowed transmission term and an analytic stand-in
 // for the sky's ambient light; the sun arrives through the cascaded shadows.
 
-import bevy_pbr::render::forward_io::{FragmentOutput, Vertex, VertexOutput};
+import bevy_pbr::render::forward_io::{FragmentOutput, Vertex};
 import bevy_pbr::render::mesh_functions;
 import bevy_pbr::render::mesh_view_bindings::{lights, view};
 import bevy_pbr::render::mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT;
@@ -19,9 +18,10 @@ struct GrassUniforms {
     sun_dir: vec4<f32>,  // xyz: toward the sun, w: sun visible
     sun: vec4<f32>,      // rgb: sun colour, w: intensity
     sky: vec4<f32>,      // rgb: mid sky, w: hemisphere intensity
+    zenith: vec4<f32>,
     hemi: vec4<f32>,     // rgb: hemisphere sky, w: ground fill
     ground: vec4<f32>,   // rgb: hemisphere ground, w: lamps
-    horizon: vec4<f32>,  // rgb: horizon toward the sun, w: glow strength
+    horizon: vec4<f32>,  // rgb: horizon toward the sun, w: sun elevation tangent
     bounce: vec4<f32>,   // rgb: warm bounce of the sunlit country
 };
 
@@ -32,8 +32,14 @@ struct GrassUniforms {
 @group(3) @binding(4) var atlas_sampler: sampler;
 
 const SUN_FLAT: vec2<f32> = vec2<f32>(0.6156615, 0.7880108);
-// The centre of the atlas's solid cell: anything sampled elsewhere is a head.
-const SOLID_CENTRE: vec2<f32> = vec2<f32>(0.5625, 0.4375);
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_position: vec4<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) info: vec4<f32>, // sun through the crop, part, flower species, blade random
+};
 
 fn noise_at(p: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(noise_tex, noise_sampler, p, 0.0);
@@ -44,27 +50,17 @@ fn vertex(input: Vertex) -> VertexOutput {
     var out: VertexOutput;
     let world_from_local = mesh_functions::get_world_from_local(input.instance_index);
     let base = world_from_local[3].xyz;
-    let col0 = world_from_local[0].xyz;
-    // The x column is the field (kind and tint), turned by the clump's lean.
-    let len0 = max(length(col0), 1e-6);
-    let roll = asin(clamp(col0.y / len0, -1.0, 1.0));
-    let sx = len0 / max(cos(roll), 0.5);
-    let field = round((sx - 1.0) * 524288.0);
-    let kind = floor(field / 4096.0);
-    let field_tint = (field - kind * 4096.0) / 4095.0;
-    // The y column is the clump's random stream and the z column its height.
-    let rnd = clamp(length(world_from_local[1].xyz) - 1.0, 0.0, 0.999999);
-    let height = length(world_from_local[2].xyz);
-    // The yaw and the lean carry the ground's albedo and the verge share.
-    let yaw = atan2(-col0.z, col0.x);
-    let a = round(yaw * 10430.378);
-    let ar = floor(a / 256.0);
-    let rest = a - ar * 256.0;
-    let verge = floor(rest / 4.0) / 63.0;
-    let b_high = (rest - floor(rest / 4.0) * 4.0) / 2.0;
-    let c = round((roll / 0.06 + 0.5) * 32768.0);
-    let ag = floor(c / 128.0);
-    let ground_col = vec3<f32>(ar, ag, b_high * 128.0 + (c - ag * 128.0)) / 255.0;
+    // Place::scale packs the field into the mantissa without rotating the mesh.
+    let field = bitcast<u32>(world_from_local[0].x);
+    let kind = f32((field >> 20u) & 7u);
+    let field_tint = f32((field >> 12u) & 255u) / 255.0;
+    let horizon = f32(field & 4095u) / 2047.5 - 1.0;
+    let ground = unpack4x8unorm(mesh_functions::get_tag(input.instance_index));
+    let ground_col = ground.rgb;
+    let verge = ground.a;
+    let rnd = world_from_local[1].y - 1.0;
+    let height = world_from_local[2].z;
+    let yaw = fract(rnd * 17.31) * 6.2832;
     let ring = grass.frame.w;
     let cs = cos(yaw);
     let sn = sin(yaw);
@@ -72,12 +68,12 @@ fn vertex(input: Vertex) -> VertexOutput {
     let is_wheat = grass.frame.z < 0.5;
     let is_flower = grass.frame.z > 1.5;
     let blade = input.color;
-    let t = input.position.y;
+    let t = blade.y;
     let part = blade.z;
     let blade_rnd = fract(blade.w * 7.13 + rnd * 3.7);
     let spread = fract(rnd * 5.77) * 0.28 + 0.88;
     let local = input.position.xz * spread;
-    var world = base + vec3<f32>(local.x * cs + local.y * sn, t * height, local.y * cs - local.x * sn);
+    var world = base + vec3<f32>(local.x * cs + local.y * sn, input.position.y * height, local.y * cs - local.x * sn);
 
     // Grass clumps lean and splay each their own way; standing wheat stays upright.
     if !is_wheat && !is_flower {
@@ -88,12 +84,12 @@ fn vertex(input: Vertex) -> VertexOutput {
     }
 
     // Wind: gusts roll across the crop in waves; each stalk adds its own quick flutter.
-    let true_xz = world.xz + vec2<f32>(0.0, grass.frame.y);
+    let true_xz = base.xz + vec2<f32>(0.0, grass.frame.y);
     let drift = grass.wind.xy * grass.frame.x;
     let gust = clamp((noise_at((true_xz - drift * 5.2) / 128.0).g * 0.72
         + noise_at((true_xz - drift * 7.4) / 32.0 + vec2<f32>(0.37, 0.61)).g * 0.28 - 0.34) * 2.6, 0.0, 1.0);
     let broad = noise_at(true_xz / 64.0 + vec2<f32>(0.19, 0.53));
-    let wave = sin(dot(world.xz, grass.wind.xy) * 0.42 - grass.frame.x * 2.5 + broad.r * 7.0) * 0.5 + 0.5;
+    let wave = sin(dot(base.xz, grass.wind.xy) * 0.42 - grass.frame.x * 2.5 + broad.r * 7.0) * 0.5 + 0.5;
     let press = gust * (wave * 0.7 + 0.5);
     let bend = (press * 0.26 + 0.035) * height * grass.wind.w * t * t;
     let flutter = sin(grass.frame.x * 4.4 + blade_rnd * 31.0 + t * 2.2) * 0.016 * (gust + 0.35) * t * t;
@@ -121,7 +117,7 @@ fn vertex(input: Vertex) -> VertexOutput {
     let own_dir = vec3<f32>(cos(own3), 0.0, sin(own3));
     let card_side = normalize(mix(
         side,
-        own_dir * select(-1.0, 1.0, dot(own_dir, side) < 0.0),
+        own_dir * select(1.0, -1.0, dot(own_dir, side) < 0.0),
         0.55,
     ));
     let half_width = abs(blade.x);
@@ -190,7 +186,7 @@ fn vertex(input: Vertex) -> VertexOutput {
         // Take the hue of the land underneath: heath stays brown, meadow stays olive.
         colour = mix(colour, ground_col * (smoothstep(0.0, 0.9, t) * 1.5 + 0.25), select(0.24, 0.42, kind > 0.5 && kind < 1.5));
         let head_colour = mix(vec3<f32>(0.52, 0.36, 0.13), vec3<f32>(0.24, 0.11, 0.05), step(0.72, blade_rnd));
-        colour = select(colour, head_colour, part > 0.5 && part < 1.5 && !is_flower);
+        colour = select(colour, head_colour * (1.0 - lamps * 0.58), part > 0.5 && part < 1.5) * tone;
         if is_flower {
             colour = mix(vec3<f32>(0.02, 0.035, 0.005), vec3<f32>(0.11, 0.165, 0.028), t) * tone;
         }
@@ -204,11 +200,11 @@ fn vertex(input: Vertex) -> VertexOutput {
     // Far away the blades melt into the colour of the ground they stand on, so no ring edge shows.
     var melt = smoothstep(34.0, 122.0, cam_dist);
     // Looking down on turf, each blade is a thin stroke over the soil: blend those into it much sooner.
-    if !is_wheat {
+    if !is_wheat && !is_flower {
         let look_down = smoothstep(0.1, 0.45, v.y) * smoothstep(14.0, 34.0, cam_dist);
         melt = max(melt, look_down * 0.82);
     }
-    colour = mix(colour, ground_col * drifts * (t * 0.46 + select(0.62, 0.74, !is_wheat)), melt * 0.92);
+    colour = mix(colour, ground_col * drifts * (t * 0.46 + select(0.62, 0.74, !is_wheat && !is_flower)), melt * 0.92);
     // Looking toward the sun the lens sees the shaded sides and the dark foot of the crop; with the sun
     // behind, every stalk shows its lit face, so the shade all but goes and the ears are a paler gold.
     let against = smoothstep(-0.35, 0.55, dot(normalize(-to_cam.xz + vec2<f32>(1e-4, 0.0)), SUN_FLAT));
@@ -226,6 +222,16 @@ fn vertex(input: Vertex) -> VertexOutput {
     if is_head && is_flower {
         uv.x += select(min(kind, 3.0), 1.0, kind > 3.5 && kind < 4.5) * 0.125;
     }
+    // A low sun barely reaches down into a standing crop.
+    let lift = clamp(t, 0.0, 1.0);
+    let in_crop = select(
+        mix(smoothstep(0.05, 0.7, lift) * 0.62 + 0.38, 1.0, melt),
+        mix(smoothstep(0.3, 0.92, lift) * 0.84 + 0.16, 0.86, melt),
+        is_wheat,
+    );
+    let deep = mix(mix(in_crop * 0.4 + 0.66, in_crop, against), 1.0, lamps);
+    let ridge = smoothstep(horizon - 0.014, horizon + 0.03, grass.horizon.w);
+    out.info = vec4<f32>(deep * ridge, part, kind, blade_rnd);
     out.color = vec4<f32>(colour, t);
     out.world_position = vec4<f32>(world, melt);
     out.uv = uv;
@@ -259,7 +265,7 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     }
     let is_wheat = grass.frame.z < 0.5;
     let is_flower = grass.frame.z > 1.5;
-    let is_head = distance(in.uv, SOLID_CENTRE) > 1e-4;
+    let is_head = in.info.y > 1.5 && in.info.y < 2.5;
     let t = clamp(in.color.a, 0.0, 1.0);
     let melt = in.world_position.w;
     let own = 1.0 - melt * 0.86;
@@ -267,54 +273,45 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let ground_fill = grass.hemi.w;
     let sun_visible = grass.sun_dir.w;
 
-    var surface = in.color.rgb * (atlas.r * 0.95 + 0.34);
+    // The near ring combines the opaque stems and masked heads in one mesh.
+    let opaque_stem = grass.frame.w < 0.5 && !is_flower && in.info.y < 0.5;
+    var surface = in.color.rgb * select(atlas.r * 0.95 + 0.34, 1.0, opaque_stem);
     var glow = pow(t, 2.0) * select(0.5, 0.4, is_wheat);
-    if is_head {
-        if is_wheat {
-            // Plump grain reads darker and browner; the fine awns stay pale straw.
-            let grain = smoothstep(0.86, 0.98, atlas.g);
-            surface *= mix(vec3<f32>(1.0), vec3<f32>(0.84, 0.76, 0.66), grain);
-            // The whiskers carry the light; the plump grain between them lets far less through.
-            let awn = smoothstep(0.62, 0.74, atlas.g) * (1.0 - smoothstep(0.86, 0.96, atlas.g));
-            glow *= awn * 2.3 + 0.46;
-        } else if is_flower {
-            // 0 oxeye daisy, 1 hawkbit, 2 poppy, 3 scabious, 4 ragwort.
-            let kind = floor(fract(noise_at(in.world_position.xz / 64.0 + vec2<f32>(0.43, 0.87)).g * 5.3) * 5.0);
-            var petals = vec3<f32>(0.54, 0.33, 0.022);
-            if kind < 0.5 {
-                petals = vec3<f32>(0.54, 0.52, 0.44);
-            } else if kind < 1.5 {
-                petals = vec3<f32>(0.6, 0.38, 0.03);
-            } else if kind < 2.5 {
-                petals = vec3<f32>(0.3, 0.03, 0.012);
-            } else if kind < 3.5 {
-                petals = vec3<f32>(0.17, 0.11, 0.3);
-            }
-            // As the light goes, colour goes out of the petals first.
-            let grey = vec3<f32>(dot(petals, vec3<f32>(0.3, 0.55, 0.15)));
-            var petal = mix(petals, grey * vec3<f32>(0.92, 0.9, 1.05), lamps * 0.72);
-            petal *= 0.97 * (1.0 - lamps * 0.62);
-            let heart = vec3<f32>(0.62, 0.36, 0.015) * (atlas.r + 0.2);
-            surface = mix(petal * (atlas.r * 0.75 + 0.35), heart, atlas.b);
+    if is_wheat && !opaque_stem {
+        // Plump grain reads darker and browner; the fine awns stay pale straw.
+        let grain = smoothstep(0.86, 0.98, atlas.g);
+        surface *= mix(vec3<f32>(1.0), vec3<f32>(0.84, 0.76, 0.66), grain);
+        // The whiskers carry the light; the plump grain between them lets far less through.
+        let awn = smoothstep(0.62, 0.74, atlas.g) * (1.0 - smoothstep(0.86, 0.96, atlas.g));
+        glow *= awn * 2.3 + 0.46;
+    } else if is_flower && is_head {
+        // 0 oxeye daisy, 1 hawkbit, 2 poppy, 3 scabious, 4 ragwort.
+        let kind = in.info.z;
+        var petals = vec3<f32>(0.54, 0.33, 0.022);
+        if kind < 0.5 {
+            petals = vec3<f32>(0.54, 0.52, 0.44);
+        } else if kind < 1.5 {
+            petals = vec3<f32>(0.6, 0.38, 0.03);
+        } else if kind < 2.5 {
+            petals = vec3<f32>(0.3, 0.03, 0.012);
+        } else if kind < 3.5 {
+            petals = vec3<f32>(0.17, 0.11, 0.3);
         }
+        // As the light goes, colour goes out of the petals first.
+        let grey = vec3<f32>(dot(petals, vec3<f32>(0.3, 0.55, 0.15)));
+        var petal = mix(petals, grey * vec3<f32>(0.92, 0.9, 1.05), lamps * 0.72);
+        petal *= (in.info.w * 0.3 + 0.82) * (1.0 - lamps * 0.62);
+        let heart = vec3<f32>(0.62, 0.36, 0.015) * (atlas.r + 0.2);
+        surface = mix(petal * (atlas.r * 0.75 + 0.35), heart, atlas.b);
     }
 
-    // A low sun barely reaches down into a standing crop: `deep` is the share that gets through.
     let n = normalize(in.world_normal);
     let sun = normalize(grass.sun_dir.xyz);
     let to_eye = normalize(view.world_position.xyz - in.world_position.xyz);
     let floor_ao = select(0.46, 0.28, is_wheat);
     let ao = mix(smoothstep(0.0, 0.75, t) * (1.0 - floor_ao) + floor_ao, 1.0, melt);
-    let against = smoothstep(-0.35, 0.55, dot(normalize(-to_eye.xz + vec2<f32>(1e-4, 0.0)), SUN_FLAT));
-    let in_crop = select(
-        mix(smoothstep(0.05, 0.7, t) * 0.62 + 0.38, 1.0, melt),
-        mix(smoothstep(0.3, 0.92, t) * 0.84 + 0.16, 0.86, melt),
-        is_wheat,
-    );
-    let deep = mix(mix(in_crop * 0.4 + 0.66, in_crop, against), 1.0, lamps);
-    // The shadow lookup is offset along the sun, as it is on the ground.
-    let shadow = sun_shadow(in.world_position.xyz, in.position.xy);
-    let light = grass.sun.rgb * grass.sun.w * deep * shadow;
+    let shadow = sun_shadow(in.world_position.xyz + vec3<f32>(0.0, 0.07, 0.0), in.position.xy);
+    let light = grass.sun.rgb * grass.sun.w * in.info.x * shadow;
 
     let facing = clamp(dot(n, sun), 0.0, 1.0);
     // Looking toward the sun through the leaf, plus a soft wrap onto the side facing away from it.
@@ -331,7 +328,7 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
 
     // The sky over the crop, warmed by the light the sunlit crop all round throws back.
     let irradiance = mix(grass.ground.rgb, grass.hemi.rgb, 0.5 * n.y + 0.5) * grass.sky.w;
-    let sky = (grass.sky.rgb * 0.5 + grass.horizon.rgb * (sun_visible * 0.1 + 0.1) + grass.bounce.rgb * 1.4)
+    let sky = (mix(grass.sky.rgb, grass.zenith.rgb, 0.2) * 0.5 + grass.horizon.rgb * (sun_visible * 0.1 + 0.1) + grass.bounce.rgb * 1.4)
         * ground_fill;
     let indirect = (irradiance * 0.3183099 * (ground_fill * 0.5 + 0.5) + sky) * surface * ao;
     let emissive = surface * mix(grass.sky.rgb, grass.horizon.rgb, sun_visible * 0.45) * 0.2

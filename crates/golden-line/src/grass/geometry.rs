@@ -56,7 +56,8 @@ const fn rect(x: i32, y: i32, w: i32, h: i32, pad: i32) -> Cell {
 #[derive(Clone, Copy)]
 struct Cell([f32; 4]);
 
-const SOLID: Cell = rect(512 + 16, 400, 96, 96, 8);
+// Stems sample the solid cell centre even at the coarsest mip.
+const SOLID: Cell = rect(576, 448, 0, 0, 0);
 const EAR: [Cell; 4] = [
     rect(0, 0, 128, 512, 3),
     rect(128, 0, 128, 512, 3),
@@ -114,10 +115,10 @@ impl Clump {
             let b = pts[(i + 1).min(pts.len() - 1)];
             let t = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let f = i as f32 / (pts.len() - 1) as f32;
-            let (u, v) = (ua + (ub - ua) * f, va + (vb - va) * f);
+            let v = va + (vb - va) * f;
             let h = pts[i][1].max(0.0);
             if widths[i] == 0.0 && i == pts.len() - 1 {
-                let c = self.vert(pts[i], t, 0.0, h, part, rnd, u, v);
+                let c = self.vert(pts[i], t, 0.0, h, part, rnd, (ua + ub) * 0.5, v);
                 rows.push((c, c, true));
             } else {
                 let l = self.vert(pts[i], t, -widths[i], h, part, rnd, ua, v);
@@ -272,4 +273,29 @@ fn wheat_far() -> Clump {
 
 fn grass_far() -> Clump {
     cards(37, GRASS_CARD, 5, 0.76, 0.92, 1.02, 0.22)
+}
+
+#[test]
+fn near_and_mid_stems_use_the_solid_texel_and_heads_keep_their_atlas_cells() {
+    let head_vertices = [12 * 8, 4 * 6, 9 * 4, 9 * 6, 3 * 6, 8 * 4];
+    for ((clump, kind, _), expected) in clumps().into_iter().zip(head_vertices) {
+        let mut heads = 0;
+        for (blade, &[u, v]) in clump.blades.iter().zip(&clump.uvs) {
+            if blade[2] == 0.0 {
+                assert_eq!([u, v], [0.5625, 0.4375]);
+                continue;
+            }
+            heads += 1;
+            let cells: &[Cell] = match kind {
+                WHEAT => &EAR,
+                GRASS => &SEED,
+                FLOWER => &[FLOWER_CELL],
+                _ => unreachable!(),
+            };
+            assert!(cells.iter().any(|&Cell([left, top, right, bottom])| {
+                (left..=right).contains(&u) && (top..=bottom).contains(&v)
+            }));
+        }
+        assert_eq!(heads, expected);
+    }
 }

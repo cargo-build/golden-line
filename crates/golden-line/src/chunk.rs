@@ -43,7 +43,7 @@ pub fn build(world: &World, z0: f32) -> ChunkData {
     lineside::add_poles(&mut opaque, world, z0, z1);
     planting::add_trees(&mut opaque, &mut leaves, world, z0, z1);
     planting::add_cover(&mut grass, world, z0, z1);
-    let ground = std::sync::Arc::new(grid::build(world, z0, &horizon));
+    let ground = std::sync::Arc::new(grid::build(world, z0, &horizon, &terrain));
     bridges::build(&mut opaque, world, z0, z1);
     tunnel::build(&mut opaque, world, z0, z1);
     town::build(&mut opaque, world, z0, z1);

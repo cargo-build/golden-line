@@ -1,10 +1,8 @@
 //! The culling planes and pixel scale are constant for an entire frame.
-use crate::core::smoothstep;
 use bevy::prelude::*;
 pub(super) struct Lens {
     pub eye: Vec3,
     pub cam_ground: f32,
-    pub low_camera: f32,
     pub rise: f32,
     forward: Dir3,
     right: Dir3,
@@ -22,8 +20,6 @@ impl Lens {
         eye: Vec3,
         cam_ground: f32,
     ) -> Self {
-        // Keep blades out of the lens when the camera sits down in the grass.
-        let low_camera = smoothstep(2.6, 1.0, eye.y - cam_ground);
         // The four side planes of the lens, as half-angles: a clump survives when
         // its centre lies within them, give or take the clump's reach.
         let (vertical, aspect, height) =
@@ -52,7 +48,6 @@ impl Lens {
         Self {
             eye,
             cam_ground,
-            low_camera,
             rise,
             forward,
             right,

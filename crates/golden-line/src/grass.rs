@@ -9,9 +9,12 @@ use bevy::image::{
     ImageSamplerDescriptor, ImageType,
 };
 use bevy::light::NotShadowCaster;
+use bevy::mesh::{MeshTag, MeshVertexBufferLayoutRef};
+use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::reflect::TypePath;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::render::render_resource::{RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::shader::ShaderRef;
 
 use crate::app::CameraRig;
@@ -53,11 +56,12 @@ pub struct GrassUniforms {
     pub sun: Vec4,
     /// rgb: mid sky, w: hemisphere intensity.
     pub sky: Vec4,
+    pub zenith: Vec4,
     /// rgb: hemisphere sky, w: ground fill.
     pub hemi: Vec4,
     /// rgb: hemisphere ground, w: lamps.
     pub ground: Vec4,
-    /// rgb: horizon toward the sun, w: glow strength.
+    /// rgb: horizon toward the sun, w: sun elevation tangent.
     pub horizon: Vec4,
     /// rgb: warm bounce of the sunlit country.
     pub bounce: Vec4,
@@ -77,18 +81,42 @@ impl Material for GrassMaterial {
     fn alpha_mode(&self) -> AlphaMode {
         AlphaMode::AlphaToCoverage
     }
+
+    fn specialize(
+        _: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.primitive.cull_mode = None;
+        Ok(())
+    }
 }
 
 #[derive(Component)]
-struct Slot;
+struct Slot {
+    bucket: usize,
+    index: usize,
+}
+
+type Slots<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Slot,
+        &'static mut Transform,
+        &'static mut Visibility,
+        &'static mut MeshTag,
+    ),
+>;
 
 #[derive(Resource)]
 pub struct GrassMaterials(pub [Handle<GrassMaterial>; 8]);
 
 /// Lateral half-width of the ground strip each chunk publishes for the crop.
-pub const GROUND_HALF_D: f32 = 64.0;
-pub const GROUND_COLS: usize = 129;
-pub const GROUND_ROW_STEP: f32 = 2.5;
+pub const GROUND_HALF_D: f32 = 128.0;
+pub const GROUND_COLS: usize = 2 * GROUND_HALF_D as usize + 1;
+pub const GROUND_ROW_STEP: f32 = 2.0;
 
 pub struct GrassPlugin;
 
@@ -183,16 +211,17 @@ fn setup(
             atlas: atlas.clone(),
         });
         let handle = material.clone();
-        let count = POOL[(ring * 3 + kind) as usize];
+        let bucket = (ring * 3 + kind) as usize;
         commands.queue(move |world: &mut World| {
-            world.spawn_batch((0..count).map(|_| {
+            world.spawn_batch((0..POOL[bucket]).map(|index| {
                 (
                     Mesh3d(mesh.clone()),
                     MeshMaterial3d(material.clone()),
                     Transform::from_scale(Vec3::ZERO),
                     Visibility::Hidden,
                     NotShadowCaster,
-                    Slot,
+                    MeshTag::default(),
+                    Slot { bucket, index },
                 )
             }));
         });
@@ -205,7 +234,6 @@ fn setup(
 #[derive(Default)]
 struct Visible {
     by_bucket: [Vec<Place>; 8],
-    last: [usize; 8],
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -217,7 +245,7 @@ fn update(
     grids: Res<GroundGrids>,
     noise: Res<NoiseSheet>,
     camera: Query<(&Transform, &Projection, &Camera), (With<CameraRig>, Without<Slot>)>,
-    mut slots: Query<(&mut Transform, &mut Visibility), With<Slot>>,
+    mut slots: Slots,
     mut visible: Local<Visible>,
     materials: Res<GrassMaterials>,
     mut assets: ResMut<Assets<GrassMaterial>>,
@@ -242,37 +270,19 @@ fn update(
 }
 
 impl Visible {
-    fn apply(
-        &mut self,
-        slots: &mut Query<(&mut Transform, &mut Visibility), With<Slot>>,
-        origin: f32,
-    ) {
-        let survivors = &self.by_bucket;
-        // Slots are written in spawn order, which is bucket order.
-        let mut it = slots.iter_mut();
-        for (bucket, list) in survivors.iter().enumerate() {
-            for place in list {
-                let Some((mut transform, mut visibility)) = it.next() else {
-                    break;
-                };
-                let (scale, rotation) = place.pose();
-                transform.translation = place.position - Vec3::Z * origin;
-                transform.rotation = rotation;
-                transform.scale = scale;
-                *visibility = Visibility::Visible;
-            }
-            // What this bucket showed last frame and shows no longer.
-            for _ in list.len()..self.last[bucket] {
-                let Some((_, mut visibility)) = it.next() else {
-                    break;
-                };
-                *visibility = Visibility::Hidden;
-            }
+    fn apply(&self, slots: &mut Slots, origin: f32) {
+        for (slot, mut transform, mut visibility, mut tag) in slots {
+            let Some(place) = self.by_bucket[slot.bucket].get(slot.index) else {
+                visibility.set_if_neq(Visibility::Hidden);
+                continue;
+            };
+            transform.set_if_neq(
+                Transform::from_translation(place.position - Vec3::Z * origin)
+                    .with_scale(place.scale()),
+            );
+            tag.set_if_neq(place.tag());
+            visibility.set_if_neq(Visibility::Visible);
         }
-        for (_, mut visibility) in it {
-            *visibility = Visibility::Hidden;
-        }
-        self.last = survivors.each_ref().map(Vec::len);
     }
 }
 
@@ -306,6 +316,7 @@ fn lighting(
             p.sun_intensity,
         );
         u.sky = Vec4::new(p.sky_mid[0], p.sky_mid[1], p.sky_mid[2], p.hemi_intensity);
+        u.zenith = Vec3::from_array(p.sky_zenith).extend(0.0);
         u.hemi = Vec4::new(p.hemi_sky[0], p.hemi_sky[1], p.hemi_sky[2], p.ground_fill);
         u.ground = Vec4::new(
             p.hemi_ground[0],
@@ -317,7 +328,7 @@ fn lighting(
             p.sky_horizon_sun[0] * 1.12,
             p.sky_horizon_sun[1] * 1.12,
             p.sky_horizon_sun[2] * 1.12,
-            p.glow,
+            p.sun_elevation.to_radians().tan(),
         );
         let bounce = p.sun_intensity * 0.036 * sun_visible;
         u.bounce = Vec4::new(

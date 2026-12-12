@@ -6,6 +6,7 @@ use crate::{
     chunk::GroundCell,
     core::{lerp, smoothstep},
 };
+use bevy::mesh::MeshTag;
 use bevy::prelude::*;
 
 /// A candidate lattice around the camera: spacing in metres, cells per side,
@@ -88,30 +89,35 @@ pub(super) struct Place {
     height: f32,
     kind: u8,
     tint: f32,
+    horizon: f32,
     verge: f32,
     rnd: f32,
     /// The terrain's albedo under the clump, eight bits a channel.
     albedo: [u8; 3],
 }
 
-/// A clump's record rides on its transform: the lengths of the scale columns
-/// carry the field (kind and tint), the clump's random stream and its height,
-/// and its two rotations carry the ground's albedo and the verge share.
+#[cfg(test)]
+mod tests;
+
 impl Place {
-    pub fn pose(&self) -> (Vec3, Quat) {
-        let [r, g, b] = self.albedo.map(u32::from);
-        let verge = (self.verge * 63.0).round() as u32;
-        let yaw =
-            ((r << 8) | (verge << 2) | (b >> 7) << 1) as f32 / 65_536.0 * std::f32::consts::TAU;
-        let roll = ((g << 7) | (b & 0x7f)) as f32 / 32_768.0 * 0.06 - 0.03;
-        (
-            Vec3::new(
-                1.0 + (f32::from(self.kind) * 4096.0 + (self.tint * 4095.0).round()) / 524_288.0,
-                1.0 + self.rnd,
-                self.height,
-            ),
-            Quat::from_rotation_y(yaw) * Quat::from_rotation_z(roll),
-        )
+    /// Keep the transform axis-aligned. The 23 mantissa bits of scale.x hold
+    /// the kind (3), tint (8) and skyline tangent (12) read by grass.wesl.
+    pub fn scale(&self) -> Vec3 {
+        let tint = (self.tint * 255.0).round() as u32;
+        let ridge = ((self.horizon.clamp(-1.0, 1.0) + 1.0) * 2047.5).round() as u32;
+        let field =
+            f32::from_bits(1.0f32.to_bits() | (u32::from(self.kind) << 20) | (tint << 12) | ridge);
+        Vec3::new(field, 1.0 + self.rnd, self.height)
+    }
+
+    pub fn tag(&self) -> MeshTag {
+        let [r, g, b] = self.albedo;
+        MeshTag::new(u32::from_le_bytes([
+            r,
+            g,
+            b,
+            (self.verge * 255.0).round() as u8,
+        ]))
     }
 }
 
@@ -157,6 +163,7 @@ struct Sample {
     flat: f32,
     dist: f32,
     lateral: f32,
+    low_camera: f32,
 }
 
 impl Sample {
@@ -211,6 +218,7 @@ impl Sample {
         }
 
         Some(Self {
+            low_camera: smoothstep(2.6, 1.0, eye.y - cell.ground),
             cell,
             seed,
             ring_index,
@@ -233,7 +241,6 @@ impl Sample {
             lateral,
             ..
         } = *self;
-        let low_camera = lens.low_camera;
         let h4 = hash01(seed.wrapping_add(3));
         let h5 = hash01(seed.wrapping_add(4));
         let h6 = hash01(seed.wrapping_add(5));
@@ -252,7 +259,7 @@ impl Sample {
         }
         let verge = smoothstep(15.0, 8.0, lateral);
 
-        let height = self.height(noise, lens, is_wheat, verge, h5);
+        let height = self.height(noise, is_wheat, verge, h5);
         if !self.in_view(lens, is_wheat, verge, height, h5, h6) {
             return None;
         }
@@ -261,7 +268,7 @@ impl Sample {
         let bloom = smoothstep(0.56, 0.74, drift)
             * (verge * 0.7 + if cell.kind == 4 { 0.75 } else { 0.12 });
         // A flower head close to a low lens reads as a flat paper shape, so none grow within a few metres.
-        let under_lens = lerp(1.0, smoothstep(4.5, 9.0, flat), low_camera);
+        let under_lens = lerp(1.0, smoothstep(4.5, 9.0, flat), self.low_camera);
         let is_flower = is_grass
             && ring_index < 2
             && h6 < bloom * if ring_index == 0 { 0.5 } else { 0.7 } * under_lens;
@@ -287,7 +294,13 @@ impl Sample {
             Place {
                 position: Vec3::new(px, cell.ground, pz),
                 height: tall,
-                kind: cell.kind,
+                horizon: cell.horizon,
+                kind: if is_flower {
+                    let patch = noise.sample(px / 64.0 + 0.43, pz / 64.0 + 0.87, 1);
+                    ((patch * 5.3 + hash01(seed.wrapping_add(6)) * 0.22).fract() * 5.0) as u8
+                } else {
+                    cell.kind
+                },
                 tint: cell.tint,
                 verge,
                 rnd: h6,
@@ -298,7 +311,7 @@ impl Sample {
         ))
     }
 
-    fn height(&self, noise: &NoiseSheet, lens: &Lens, is_wheat: bool, verge: f32, h5: f32) -> f32 {
+    fn height(&self, noise: &NoiseSheet, is_wheat: bool, verge: f32, h5: f32) -> f32 {
         let Self {
             ref cell,
             px,
@@ -310,7 +323,6 @@ impl Sample {
             ..
         } = *self;
         let stubble = cell.kind == 2;
-        let low_camera = lens.low_camera;
         let mut height = if is_wheat {
             let wheat_height = if stubble {
                 0.17
@@ -346,7 +358,11 @@ impl Sample {
             meadow * (h5 * h5 * 0.8 + 0.77)
         };
         // Keep blades out of the lens when the camera sits down in the grass.
-        height *= lerp(1.0, smoothstep(0.8, 4.4, flat) * 0.56 + 0.44, low_camera);
+        height *= lerp(
+            1.0,
+            smoothstep(0.8, 4.4, flat) * 0.56 + 0.44,
+            self.low_camera,
+        );
         if ring_index == 2 {
             height *= 1.0 - smoothstep(104.0, 140.0, dist) * 0.45;
         }
@@ -375,9 +391,8 @@ impl Sample {
         } = *self;
         let ring = RINGS[ring_index];
         let eye = lens.eye;
-        let low_camera = lens.low_camera;
         let reach = ring.reach + height * 0.5;
-        let mut visible = flat > lerp(0.0, 0.42, low_camera);
+        let mut visible = flat > lerp(0.0, 0.42, self.low_camera);
         // Seen from far off, stubble and grazed turf are flat: the terrain carries them better than cards.
         if ring_index == 2 {
             visible &= height

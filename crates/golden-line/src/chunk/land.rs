@@ -293,7 +293,7 @@ fn triangles(rows: &[Row], columns: &[f32]) -> Indices {
             }
             let a = (j * nc + i) as u32;
             let (near, far, next) = (a, a + nc as u32, a + 1);
-            indices.extend_from_slice(&[near, far, far + 1, near, far + 1, next]);
+            indices.extend_from_slice(&[near, far, next, next, far, far + 1]);
         }
     }
 
