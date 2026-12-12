@@ -38,6 +38,10 @@ the [documentation](doc/README.md).
 `cargo build`, not `cargo check`, before launching a binary: a stale
 `target/` runs old code.
 
+Use `just gate` for preparation. Only an explicit dependency refresh runs
+`just deps-update`. Review the selected toolchain, releases, compatibility
+and migrations before accepting the manifest and lockfile changes.
+
 ## Heavy jobs
 
 A command above roughly 1–2 GiB, or expected to run longer than about three

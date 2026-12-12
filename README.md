@@ -34,6 +34,12 @@ just gate        # cargo fmt --check, clippy -D warnings, tests
 just run
 ```
 
+Use `just gate` for routine preparation. To refresh dependencies explicitly,
+install `cargo-upgrade` from cargo-edit and run `just deps-update`. It can
+change major versions, updates the lockfile and runs the gate. Review the
+toolchain and release notes, migrate affected APIs and check the resulting
+diff even when the gate passes.
+
 This repository carries no flake: the devShell is the wrapper's, reached
 through the ignored `.envrc` the wrapper writes.
 

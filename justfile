@@ -35,3 +35,9 @@ clippy:
 # Everything a change must pass before landing.
 gate: fmt-check clippy test
     @echo "gate green"
+
+# Explicit dependency refresh. Requires cargo-edit's cargo-upgrade.
+deps-update:
+    cargo upgrade --incompatible allow --pinned allow --recursive false
+    cargo update
+    just gate
