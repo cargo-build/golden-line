@@ -92,6 +92,19 @@ fn spawn_chunk(
             Visibility::default(),
         ))
         .with_children(|chunk| {
+            for part in data.telegraph {
+                let mut entity = chunk.spawn((
+                    Mesh3d(meshes.add(part.mesh)),
+                    MeshMaterial3d(materials.opaque.clone()),
+                    part.span,
+                ));
+                if part.span.is_wire() {
+                    entity.insert(NotShadowCaster);
+                }
+            }
+            for section in data.tunnel {
+                materials.masonry.spawn(chunk, meshes, section);
+            }
             chunk.spawn((
                 Mesh3d(meshes.add(data.terrain)),
                 MeshMaterial3d(materials.ground.clone()),
@@ -127,6 +140,22 @@ fn spawn_chunk(
             }
         })
         .id()
+}
+
+pub(super) fn frame_telegraph(
+    world: Res<WorldRes>,
+    ride: Res<Ride>,
+    shot: Res<crate::shots::ShotState>,
+    mut parts: Query<(&chunk::Span, &mut Visibility)>,
+) {
+    let gap = shot.clear_poles(&world.0, &ride);
+    for (span, mut visibility) in &mut parts {
+        visibility.set_if_neq(if span.cleared(gap) {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        });
+    }
 }
 
 pub(super) fn update_chunk_anchors(
@@ -249,6 +278,7 @@ mod tests {
         let mut app = App::new();
         let mut meshes = Assets::<Mesh>::default();
         let materials = WorldMaterials {
+            masonry: default(),
             ground: default(),
             track: default(),
             opaque: default(),
@@ -258,6 +288,12 @@ mod tests {
         };
         let mesh = || Mesh::from(Cuboid::default());
         let chunk = ChunkData {
+            telegraph: vec![],
+            tunnel: vec![crate::masonry::Section {
+                mesh: mesh(),
+                finish: crate::masonry::Finish::Brick,
+                sight: crate::masonry::Sight::FarEnd(3200.0),
+            }],
             z0: 1600.0,
             terrain: mesh(),
             track: mesh(),
@@ -281,7 +317,7 @@ mod tests {
         );
         world.flush();
         let mut surfaces = world.query::<&Mesh3d>();
-        assert_eq!(surfaces.iter(world).count(), 6);
+        assert_eq!(surfaces.iter(world).count(), 7);
         world.despawn(anchor);
         assert_eq!(surfaces.iter(world).count(), 0);
     }

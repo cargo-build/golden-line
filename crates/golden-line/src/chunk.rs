@@ -16,6 +16,7 @@ use bevy::prelude::*;
 use crate::config::CHUNK_LEN;
 pub(crate) use grid::{GroundCell, GroundGrid};
 pub(crate) use land::{Horizon, columns};
+pub(crate) use lineside::{LineMesh, Span};
 
 pub struct ChunkData {
     pub z0: f32,
@@ -23,6 +24,8 @@ pub struct ChunkData {
     pub terrain: Mesh,
     /// The ballast shoulder and the rails, under the track material.
     pub track: Mesh,
+    pub tunnel: Vec<crate::masonry::Section>,
+    pub telegraph: Vec<LineMesh>,
     pub opaque: Mesh,
     pub leaves: Option<Mesh>,
     pub grass: Option<Mesh>,
@@ -37,15 +40,17 @@ pub fn build(world: &World, z0: f32) -> ChunkData {
     let mut grass = MeshBuilder::with_capacity(24_000);
     let mut water = MeshBuilder::with_capacity(600);
 
-    let (terrain, horizon) = land::build(world, z0, z1);
+    let exits = tunnel::exits(world, z0, z1);
+    let (terrain, mut horizon) = land::build(world, z0, z1);
+    horizon.open_cutting(world, &exits);
     let track = crate::trackway::build(world, &horizon, z0);
     lineside::add_sleepers(&mut opaque, world, z0, z1);
-    lineside::add_poles(&mut opaque, world, z0, z1);
-    planting::add_trees(&mut opaque, &mut leaves, world, z0, z1);
+    let telegraph = lineside::telegraph(world, z0, z1);
+    planting::add_trees(&mut opaque, &mut leaves, world, z0, z1, &exits);
     planting::add_cover(&mut grass, world, z0, z1);
     let ground = std::sync::Arc::new(grid::build(world, z0, &horizon, &terrain));
     bridges::build(&mut opaque, world, z0, z1);
-    tunnel::build(&mut opaque, world, z0, z1);
+    let tunnel = tunnel::build(world, z0, z1);
     town::build(&mut opaque, world, z0, z1);
     water::build(&mut water, world, z0, z1);
 
@@ -63,6 +68,8 @@ pub fn build(world: &World, z0: f32) -> ChunkData {
         z0,
         terrain,
         track,
+        tunnel,
+        telegraph,
         opaque: opaque.build(),
         leaves: finish(leaves),
         grass: finish(grass),

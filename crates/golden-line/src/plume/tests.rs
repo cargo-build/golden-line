@@ -316,12 +316,14 @@ fn check_exit_sample(plume: &Plume, sample: &Value, target: usize) {
     assert_eq!(counts, expected, "frame {target}");
     assert_eq!(plume.sprites(3072.0).count(), counts.iter().sum::<usize>());
     for row in rows(&sample["rows"]) {
-        let puff = plume
-            .draw
-            .iter()
-            .map(|&i| &plume.puffs[i as usize])
-            .find(|p| p.kind == kind(row[0]) && (p.birth - row[1]).abs() < 1e-8)
-            .expect("matching birth");
+        let index = row[0] as usize;
+        let puff = &plume.puffs[plume.draw[index] as usize];
+        assert_eq!(puff.kind, kind(row[1]), "frame {target}, draw {index}");
+        assert!(
+            (puff.birth - row[2]).abs() < 1e-8,
+            "frame {target}, draw {index}"
+        );
+        assert_eq!(row.len(), 13);
         for (i, (value, &want)) in [
             puff.at[0],
             puff.at[1],
@@ -335,7 +337,7 @@ fn check_exit_sample(plume: &Plume, sample: &Value, target: usize) {
             (puff.land * 31.0).round(),
         ]
         .into_iter()
-        .zip(&row[2..])
+        .zip(&row[3..])
         .enumerate()
         {
             let tolerance = if i < 5 { 1e-5 } else { 1e-3 };

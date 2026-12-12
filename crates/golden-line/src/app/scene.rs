@@ -144,6 +144,8 @@ fn initial_hour() -> TimeOfDay {
     tod
 }
 
+pub(super) const SKY_INTENSITY: f32 = 0.55;
+
 fn spawn_camera(commands: &mut Commands, images: &mut Assets<Image>, environment: Handle<Image>) {
     let capture_target = capture::offscreen().then(|| {
         let mut image = Image::new_target_texture(1920, 1080, TextureFormat::Rgba8UnormSrgb, None);
@@ -181,7 +183,7 @@ fn spawn_camera(commands: &mut Commands, images: &mut Assets<Image>, environment
         // and its reflections on glossy paint and glass.
         GeneratedEnvironmentMapLight {
             environment_map: environment,
-            intensity: 0.55,
+            intensity: SKY_INTENSITY,
             rotation: Quat::IDENTITY,
             affects_lightmapped_mesh_diffuse: false,
         },

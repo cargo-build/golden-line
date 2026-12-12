@@ -24,7 +24,7 @@ use crate::app::{CameraRig, RenderOrigin, Ride, WorldRes};
 use crate::consist::Train;
 use crate::haze::Haze;
 use crate::plume::{Plume, View, field};
-use crate::shots::{self, CameraMode};
+use crate::shots::CameraMode;
 use crate::sky;
 use crate::tod::TimeOfDay;
 
@@ -221,8 +221,8 @@ fn update(
         up: [f64::from(up.x), f64::from(up.y), f64::from(up.z)],
         back: [f64::from(back.x), f64::from(back.y), f64::from(back.z)],
         drone: ride.mode == CameraMode::Drone,
-        interior: matches!(ride.mode, CameraMode::Interior | CameraMode::Cab),
-        tunnel: f64::from(shots::inside_tunnel(&world.0, eye)),
+        interior: ride.mode.enclosed(),
+        tunnel: f64::from(ride.in_bore),
         cut: steam.playback.cut,
     };
     let lamps = f64::from(tod.params.lamps);

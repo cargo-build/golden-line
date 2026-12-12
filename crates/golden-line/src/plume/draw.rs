@@ -148,3 +148,35 @@ impl Plume {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shots::CameraMode;
+
+    #[test]
+    fn only_a_passenger_sees_near_steam_fade_through_the_window() {
+        let mut plume = Plume::new();
+        plume.alive.push(0);
+        let puff = &mut plume.puffs[0];
+        puff.at = [0., 0., 11.];
+        puff.radius = 0.5;
+        puff.opacity = 0.8;
+        let mut opacity = |mode: CameraMode| {
+            plume.write(&View {
+                at: [0.; 3],
+                right: [1., 0., 0.],
+                up: [0., 1., 0.],
+                back: [0., 0., -1.],
+                drone: false,
+                interior: mode.enclosed(),
+                tunnel: 0.,
+                cut: 1,
+            });
+            assert_eq!(plume.draw.as_slice(), &[0]);
+            plume.puffs[0].draw_alpha
+        };
+        assert_eq!(opacity(CameraMode::Cab), 0.8);
+        assert_eq!(opacity(CameraMode::Interior), 0.4);
+    }
+}

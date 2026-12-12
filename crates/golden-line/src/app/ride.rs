@@ -24,6 +24,8 @@ pub struct Ride {
     /// The eye's exposure, 1 in daylight and up to [`EYE_OPEN`] after a stay in
     /// the dark of a tunnel.
     pub eye: f32,
+    /// Camera depth in the bore, shared by every lighting pass.
+    pub in_bore: f32,
     pub dazzle: f32,
     pub glare: f32,
     pub interior_lamps: f32,
@@ -46,6 +48,7 @@ impl Default for Ride {
             look_yaw: 0.0,
             look_pitch: 0.0,
             eye: 0.0,
+            in_bore: 0.0,
             dazzle: 0.0,
             glare: 0.0,
             interior_lamps: 0.0,
@@ -218,6 +221,7 @@ fn adapt_eye(
     dt: f32,
 ) {
     let (in_bore, dark) = shots::tunnel_light(world, shot_pose.position);
+    ride.in_bore = in_bore;
     (ride.dazzle, ride.glare) = shot.exit_light(ride, tod.params.lamps);
     ride.interior_lamps = tod.params.lamps.max(in_bore * 0.9);
     if tod.wants_new_day() && in_bore > 0.9 {
@@ -259,7 +263,9 @@ fn apply_lens(
     let vertical = 2.0 * ((shot_pose.fov.to_radians() / 2.0).tan() * (16.0 / 9.0) / aspect).atan();
     *projection = Projection::Perspective(PerspectiveProjection {
         fov: vertical,
-        near: if shot_pose.interior {
+        near: if ride.mode == CameraMode::Cab {
+            0.06
+        } else if shot_pose.interior {
             0.04
         } else if ride.mode == CameraMode::Tunnel {
             0.3
@@ -318,9 +324,20 @@ mod tests {
         let drag = [MouseMotion {
             delta: Vec2::new(200.0, 2000.0),
         }];
+        look(&mut ride, false, drag.iter());
+        assert_eq!((ride.look_yaw, ride.look_pitch), (0.0, 0.0));
         look(&mut ride, true, drag.iter());
         assert!((ride.look_yaw + 0.46).abs() < 1e-5);
         assert_eq!(ride.look_pitch, -1.1);
+        look(
+            &mut ride,
+            true,
+            [MouseMotion {
+                delta: Vec2::new(0., -2200.),
+            }]
+            .iter(),
+        );
+        assert_eq!(ride.look_pitch, 1.1);
         press(&mut ride, &[KeyH, KeyS]);
         assert!(ride.photo);
         assert_eq!(ride.throttle, -1.0);
@@ -333,9 +350,12 @@ mod tests {
         assert!(!ride.photo);
         assert_eq!(ride.mode, CameraMode::Drone);
         assert_eq!(ride.throttle, 0.0);
+        ride.look_pitch = 0.2;
+        ride.mode_time = 3.5;
         look(&mut ride, true, drag.iter());
-        assert_eq!(ride.look_pitch, 0.0);
+        assert_eq!(ride.look_pitch, 0.2);
         press(&mut ride, &[KeyD]);
         assert!(!ride.director);
+        assert_eq!(ride.mode_time, 0.0);
     }
 }

@@ -261,6 +261,7 @@ pub(super) fn add_trees(
     world: &World,
     z0: f32,
     z1: f32,
+    exits: &[f32],
 ) {
     let terrain = &world.terrain;
     // Jittered bands, coarser away from the line, as in the upstream world: the
@@ -300,15 +301,18 @@ pub(super) fn add_trees(
                             2
                         };
                         let scale = 0.7 + hash_float(iz, id, 28) * 1.3;
-                        add_tree(
-                            opaque,
-                            leaves,
-                            kind,
-                            Vec3::new(x, h, zj),
-                            scale,
-                            hash_float(iz, id, 29),
-                            dj.abs() > 60.0 && dj.abs() < 340.0,
-                        );
+                        let tint = hash_float(iz, id, 29);
+                        if !super::tunnel::in_glade(exits, zj, dj, kind == 4, tint) {
+                            add_tree(
+                                opaque,
+                                leaves,
+                                kind,
+                                Vec3::new(x, h, zj),
+                                scale,
+                                tint,
+                                dj.abs() > 60. && dj.abs() < 340.,
+                            );
+                        }
                     }
                     d += step;
                     id += 1;

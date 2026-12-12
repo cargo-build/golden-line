@@ -1,7 +1,6 @@
 //! The sky, film response, sun, ground and environment follow one hour.
 use super::{CameraRig, RenderOrigin, Ride, materials::WorldMaterials, ride::EYE_OPEN};
 use crate::film::Film;
-use crate::shots::CameraMode;
 use crate::sky::{self, SkyHandles, SkyRefs, SkyState, SunLight};
 use crate::tod::TimeOfDay;
 use bevy::post_process::bloom::Bloom;
@@ -39,7 +38,14 @@ pub(super) fn update_sky(
         (With<CameraRig>, Without<SunLight>, Without<sky::SkyDome>),
     >,
     mut ambient: ResMut<GlobalAmbientLight>,
-    mut lens: Query<(&mut Film, &mut Bloom), With<CameraRig>>,
+    mut lens: Query<
+        (
+            &mut Film,
+            &mut Bloom,
+            &mut bevy::light::GeneratedEnvironmentMapLight,
+        ),
+        With<CameraRig>,
+    >,
 ) {
     let p = &tod.params;
     let elapsed = ride.time;
@@ -102,11 +108,12 @@ pub(super) fn update_sky(
         (p.hemi_sky[1] + p.hemi_ground[1]) * hemi,
         (p.hemi_sky[2] + p.hemi_ground[2]) * hemi,
     );
-    ambient.brightness = 1.0;
+    ambient.brightness = 1.0 - 0.8 * ride.in_bore;
 
-    let Ok((mut film, mut bloom)) = lens.single_mut() else {
+    let Ok((mut film, mut bloom, mut environment)) = lens.single_mut() else {
         return;
     };
+    environment.intensity = super::scene::SKY_INTENSITY * (1.0 - 0.7 * ride.in_bore);
     expose(&ride, p.exposure, &mut film, &mut bloom);
     if let Some(mut lamp) = materials.get_mut(&refs.lamp) {
         lamp.emissive = LinearRgba::rgb(1.0, 0.62, 0.24) * (0.1 + p.lamps * 34.0);
@@ -117,7 +124,7 @@ pub(super) fn update_sky(
 }
 
 fn expose(ride: &Ride, exposure: f32, film: &mut Film, bloom: &mut Bloom) {
-    let interior = matches!(ride.mode, CameraMode::Interior | CameraMode::Cab);
+    let interior = ride.mode.enclosed();
     // With the eye open, the daylight beyond a tunnel mouth becomes real glare.
     let open = if interior {
         0.0
@@ -127,6 +134,9 @@ fn expose(ride: &Ride, exposure: f32, film: &mut Film, bloom: &mut Bloom) {
 
     film.exposure = exposure * ride.eye * (1.0 + ride.dazzle);
     bloom.intensity = 0.2 + open * 0.16 + ride.glare * 0.4;
+    // Bevy adds the boost at each coarser mip. Preserve the resting
+    // gain there so bright banks do not wash out the whole tunnel.
+    bloom.low_frequency_boost = (0.9 - bloom.intensity).max(0.0);
     bloom.prefilter.threshold = (1.35 - open * 0.86 - ride.glare * (1.0 - open) * 0.68).max(0.0);
     bloom.prefilter.threshold_softness = 0.01 + open * 0.3 + ride.glare * 0.25;
 }

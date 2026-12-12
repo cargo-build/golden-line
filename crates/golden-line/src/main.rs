@@ -15,6 +15,7 @@ mod haze;
 mod hud;
 mod layout;
 mod livery;
+mod masonry;
 mod mesh;
 mod motion;
 mod plume;

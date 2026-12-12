@@ -21,7 +21,12 @@ pub enum CameraMode {
     Cab,
 }
 
-impl CameraMode {}
+impl CameraMode {
+    /// The driver looks out over the engine, beyond the cab side sheet.
+    pub fn enclosed(self) -> bool {
+        self == Self::Interior
+    }
+}
 
 pub struct ShotPose {
     pub position: Vec3,
@@ -280,6 +285,19 @@ const EXIT_EYE: [(f32, [f32; 2]); 8] = [
 ];
 
 impl ShotState {
+    pub(crate) fn clear_poles(&self, world: &World, ride: &Ride) -> Option<(f32, f32)> {
+        match ride.mode {
+            CameraMode::Tunnel => self.tunnel_exit.map(|exit| {
+                (
+                    world.track.z_of_s_at(exit) - 8.,
+                    world.track.z_of_s_at(exit + 440.),
+                )
+            }),
+            CameraMode::Drone if sunset() => Some((1640., 2160.)),
+            _ => None,
+        }
+    }
+
     pub fn exit_light(&self, ride: &Ride, lamps: f32) -> (f32, f32) {
         if ride.mode == CameraMode::Tunnel
             && let Some(s) = self.tunnel_exit
@@ -625,13 +643,8 @@ fn cab_pose(train: &Train) -> ShotPose {
         target: loco.transform_point(aim),
         up: loco.rotation * Vec3::Y,
         fov: 58.0,
-        interior: true,
+        interior: false,
     }
-}
-
-/// Is a point inside a tunnel bore? Used to decide when a new day may start.
-pub fn inside_tunnel(world: &World, position: Vec3) -> f32 {
-    tunnel_light(world, position).0
 }
 
 /// Light spilling through the portal reaches the train before the eye closes.

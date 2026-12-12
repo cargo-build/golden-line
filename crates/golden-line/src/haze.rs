@@ -61,12 +61,40 @@ pub struct Haze {
     pub fog_away: Vec4,
     /// `x`: the height the valley mist pools above, `y`: its falloff.
     pub valley: Vec4,
+    /// Nearest pair of portal centres, spring and radius, in world space.
+    pub entrance: Vec4,
+    pub exit: Vec4,
+}
+
+fn openings(world: &crate::world::World, eye_z: f32) -> [Vec4; 2] {
+    let nearest = world
+        .terrain
+        .near(eye_z)
+        .into_iter()
+        .filter(|f| f.segment.kind == crate::layout::SegmentType::Tunnel)
+        .map(|f| world.terrain.tunnel_span(&f))
+        .min_by(|&(a, b), &(c, d)| {
+            let gap = |lo: f32, hi: f32| (lo - eye_z).max(eye_z - hi).max(0.0);
+            gap(a, b).total_cmp(&gap(c, d))
+        });
+    let Some((a, b)) = nearest else {
+        return [Vec4::ZERO; 2];
+    };
+    [a, b].map(|z| {
+        Vec4::new(
+            world.track.x_at(z),
+            world.track.y_at(z) + crate::config::TUNNEL_SPRING,
+            z,
+            crate::config::TUNNEL_HALF_W,
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn update(
     time: Res<Time>,
     tod: Res<TimeOfDay>,
+    ride: Res<crate::app::Ride>,
     world: Res<WorldRes>,
     train: Res<Train>,
     origin: Res<RenderOrigin>,
@@ -118,7 +146,8 @@ fn update(
         p.valley_density,
     );
     haze.valley = Vec4::new(valley_base, 1.0 / 19.0, 0.0, 0.0);
-    haze.forward.w = 1.0 - crate::shots::inside_tunnel(&world.0, eye) * 0.9;
+    haze.forward.w = 1.0 - ride.in_bore * 0.9;
+    [haze.entrance, haze.exit] = openings(&world.0, eye.z);
 }
 
 #[derive(Resource, Default)]

@@ -81,8 +81,10 @@ JavaScript world: the RNG, the layout opening, track frames at a reference
 point, and terrain heights and field colours around the lake. The steam
 fixtures under `crates/golden-line/tests/fixtures/` come from the upstream
 build. The opening and crawl replay checks the emitter streams and two
-views. The tunnel replay checks valve, exhaust and portal plumes at five
-times across 228 steps, including their light and draw order.
+views. The tunnel replay checks all nine counts at five times across
+228 steps, including light and draw indices for 33 sampled puffs. The
+portal tests check both facades against the train clearance, the floor
+under the ballast, the cut on a chunk boundary and the wing walls.
 
 ## Scope
 
@@ -93,7 +95,8 @@ The train reads paint, lining, baked occlusion, lettering and window data
 from the exported models. Wheels and rods follow distance along the rail,
 and each coach bogie follows the track independently of the body.
 The camera coach switches between clear windows and a shaded view into a
-distant saloon. Interior materials and reflections are still simplified.
+distant saloon. The furnished coach combines baked light channels, window
+sun, lamplight, wood, velvet and inlay. Reflections use a mapped room.
 The cab and saloon lamps are visible to their respective cameras.
 The track and nearby crops receive cascaded sun shadows.
 Wheat, grass and wildflowers stand as instanced clumps in three rings around the lens, with atlas cards
@@ -102,7 +105,12 @@ the sky gradient. Ambient audio is simplified. Steam rises from the chimney,
 the drain cocks and the safety valves. A tunnel retains a rolling cloud after
 the locomotive leaves. The renderer combines the upstream puff atlases with
 a 64³ noise volume, a camera-space density field and opacity maps facing the
-sun and sky. The sun map also casts the trail's shadow. The viaduct has
+sun and sky. The sun map also casts the trail's shadow.
+
+The tunnel follows the curve of the track. Both mouths have stone arches,
+wing walls, ivy and planted cuttings. Light from the mouths, the engine and
+oil lamps reaches the brick lining. Camera cuts clear the telegraph line
+for the exit shot. The viaduct has
 arches, corbels, buttress refuges and cutwaters, but not every upstream
 masonry course.
 

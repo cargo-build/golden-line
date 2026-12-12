@@ -127,8 +127,7 @@ impl Puff {
 
     fn shade_mouth(&mut self, world: &World) {
         let at = self.at;
-        // The bore's breath lies in the shadow of its own arch low down and catches the sun as it rolls uself.
-
+        // The arch shades the steam until it rises above the opening.
         if self.kind == Kind::Mouth {
             let up = smoothstep(4.6, 9.2, at[1] - rail_y(world, at[2]));
             self.low_shade = 0.2 + 0.8 * up;

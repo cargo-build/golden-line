@@ -3,7 +3,6 @@
 use crate::app::{RenderOrigin, Ride, WorldRes};
 use crate::consist::Train;
 use crate::plume::{Plume, light::GRID, smoothstep};
-use crate::shots::{self, CameraMode};
 use crate::tod::TimeOfDay;
 use bevy::asset::{RenderAssetUsages, embedded_asset};
 use bevy::image::ImageSampler;
@@ -93,7 +92,6 @@ fn update(
     tod: Res<TimeOfDay>,
     origin: Res<RenderOrigin>,
     plume: Res<Plume>,
-    camera: Query<&GlobalTransform, With<crate::app::CameraRig>>,
     mut materials: ResMut<Assets<SteamShadow>>,
     mut images: ResMut<Assets<Image>>,
     mut shadow: Query<
@@ -109,10 +107,7 @@ fn update(
     let Ok((handle, mut visibility, mut transform, mut global)) = shadow.single_mut() else {
         return;
     };
-    let Ok(eye) = camera.single() else {
-        return;
-    };
-    let tunnel = shots::inside_tunnel(&world.0, eye.translation() + Vec3::Z * origin.0);
+    let tunnel = ride.in_bore;
     let strength =
         smoothstep(2.2, 7.5, f64::from(tod.params.sun_elevation)) as f32 * (1.0 - tunnel);
     let Some(map) = plume.shadow_map().filter(|_| {
@@ -145,11 +140,7 @@ fn update(
     // The smoke uses the final lens in PostUpdate, after transform propagation.
     *global = GlobalTransform::from(*transform);
     *visibility = Visibility::Visible;
-    let near = if ride.mode == CameraMode::Interior {
-        6.0
-    } else {
-        -8.0
-    };
+    let near = if ride.mode.enclosed() { 6.0 } else { -8.0 };
     mat.projection = ProjectionData {
         reference: (map.reference.as_vec3() - Vec3::Z * origin.0).extend(0.92 * strength),
         u: map.u.as_vec3().extend(0.0),

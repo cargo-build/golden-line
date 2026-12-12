@@ -13,6 +13,8 @@ struct Air {
     fog_sun: vec4<f32>,  // rgb: air toward the sun, w: its density per metre
     fog_away: vec4<f32>, // rgb: air away from the sun, w: valley mist density
     valley: vec4<f32>,   // x: height the mist pools above, y: its falloff
+    entrance: vec4<f32>, // xyz: spring at entry, w: arch radius
+    exit: vec4<f32>,
 };
 
 const SUN_FLAT: vec2<f32> = vec2<f32>(0.6156615, 0.7880108);
@@ -37,11 +39,29 @@ fn valley_depth(air: Air, rd: vec3<f32>, dist: f32) -> f32 {
     return air.fog_away.w * at_eye * dist * factor;
 }
 
+// Outside air only veils the first few metres inside a portal. A ray
+// crossing the hill above or beside the opening still sees normal air.
+fn outside(air: Air, rd: vec3<f32>, dist: f32) -> f32 {
+    let eye = air.eye.xyz;
+    if air.exit.w == 0.0 || abs(rd.z) < 1e-5 { return 1.0; }
+    let z = eye.z + dist*rd.z;
+    if z < air.entrance.z || z > air.exit.z { return 1.0; }
+    if eye.z >= air.entrance.z && eye.z <= air.exit.z {
+        return select(1.0,0.0,air.forward.w < 0.999);
+    }
+    let aperture = select(air.entrance,air.exit,eye.z > air.exit.z);
+    let uv = eye.xy + rd.xy*((aperture.z-eye.z)/rd.z) - aperture.xy;
+    let radius = length(vec2<f32>(uv.x,max(0.0,uv.y)));
+    if radius > aperture.w+0.04 || uv.y < -4.1 { return 1.0; }
+    return 0.4*(1.0-smoothstep(0.6,6.5,abs(aperture.z-z)));
+}
+
 /// Optical depth of the air along `dist` metres of `rd`, the valley mist included.
 fn air_depth(air: Air, rd: vec3<f32>, dist: f32) -> f32 {
     // Nothing happens in the first stretch, so near subjects keep their full contrast.
     let clear = max(dist - 35.0, 0.0);
-    return air.fog_sun.w * clear + valley_depth(air, rd, dist) * smoothstep(20.0, 220.0, dist);
+    let depth = air.fog_sun.w * clear + valley_depth(air, rd, dist) * smoothstep(20.0, 220.0, dist);
+    return depth * outside(air,rd,dist);
 }
 
 /// How much of a point's own light gets through that air, channel by channel.

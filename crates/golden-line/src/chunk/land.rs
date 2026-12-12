@@ -11,7 +11,7 @@ use crate::layout::SegmentType;
 use crate::terrain::Terrain;
 use crate::world::World;
 
-const ROW_STEP: f32 = 2.5;
+pub(super) const ROW_STEP: f32 = 2.5;
 pub(crate) fn columns() -> &'static [f32] {
     use std::sync::OnceLock;
     static COLUMNS: OnceLock<Vec<f32>> = OnceLock::new();
@@ -70,7 +70,14 @@ fn rows_for(terrain: &Terrain, layout: &crate::layout::Layout, z0: f32, z1: f32)
         let feature = terrain.feature(&seg);
         let (a, b) = terrain.tunnel_span(&feature);
         for pz in [a, b] {
-            if pz > z0 && pz <= z1 {
+            if pz == z0 {
+                // The preceding chunk owns the cut and ends on its far lip.
+                rows[0] = Row {
+                    z: pz + 0.02,
+                    sample: pz + 0.3,
+                    portal_pair: false,
+                };
+            } else if pz > z0 && pz <= z1 {
                 rows.push(Row {
                     z: pz - 0.02,
                     sample: pz - 0.3,
@@ -84,18 +91,13 @@ fn rows_for(terrain: &Terrain, layout: &crate::layout::Layout, z0: f32, z1: f32)
             }
         }
     }
-    rows.sort_by(|a, b| a.z.partial_cmp(&b.z).unwrap_or(std::cmp::Ordering::Equal));
+    rows.sort_by(|a, b| a.z.total_cmp(&b.z));
     let portal_rows: Vec<f32> = rows
         .iter()
-        .filter(|r| r.portal_pair || r.sample != r.z)
+        .filter(|r| r.sample != r.z)
         .map(|r| r.z)
         .collect();
-    rows.retain(|r| {
-        r.portal_pair
-            || !portal_rows
-                .iter()
-                .any(|p| (*p - r.z).abs() < 0.4 && *p != r.z)
-    });
+    rows.retain(|r| r.sample != r.z || !portal_rows.iter().any(|p| (*p - r.z).abs() < 0.4));
     rows
 }
 
@@ -103,8 +105,8 @@ fn rows_for(terrain: &Terrain, layout: &crate::layout::Layout, z0: f32, z1: f32)
 const HORIZON_STEPS: [f32; 15] = [
     7.0, 14.0, 24.0, 36.0, 52.0, 72.0, 98.0, 130.0, 170.0, 220.0, 285.0, 365.0, 465.0, 590.0, 740.0,
 ];
-const SUN_X: f32 = 0.615_661_5;
-const SUN_Z: f32 = 0.788_010_8;
+pub(super) const SUN_X: f32 = 0.615_661_5;
+pub(super) const SUN_Z: f32 = 0.788_010_8;
 
 /// The tangent of the skyline toward the sun at each terrain vertex, baked
 /// from the bare land. The shaders compare it with the sun's own tangent, so
@@ -118,6 +120,34 @@ pub(crate) struct Horizon {
 }
 
 impl Horizon {
+    /// Once the land has its natural horizon, remeasure the track bed
+    /// in the excavated approach for the rails and vehicle light probes.
+    pub(super) fn open_cutting(&mut self, world: &World, exits: &[f32]) {
+        let cols = columns();
+        let middle = cols.len() / 2;
+        for (i, &z) in self.rows.iter().enumerate() {
+            if !exits.iter().any(|&exit| z > exit && z <= exit + 40.) {
+                continue;
+            }
+            let x = world.track.x_at(z);
+            let y = world.terrain.height(x, z, false);
+            let skyline = [
+                3., 5., 7., 9., 11., 14., 17., 20., 24., 29., 36., 44., 52., 62., 72., 98., 130.,
+                170., 220., 285., 365., 465., 590., 740.,
+            ]
+            .into_iter()
+            .map(|t| {
+                let h = world.terrain.height(x + SUN_X * t, z + SUN_Z * t, false);
+                (h - y - 2.2) / t
+            })
+            .fold(-0.2_f32, f32::max);
+            let centre = i * cols.len() + middle;
+            for h in &mut self.values[centre - 1..=centre + 1] {
+                *h = h.min(skyline);
+            }
+        }
+    }
+
     pub(crate) fn at(&self, columns: &[f32], d: f32, z: f32) -> f32 {
         let nc = columns.len();
         if self.rows.len() < 2 {
@@ -364,4 +394,71 @@ fn write_vertices(
         Mesh::ATTRIBUTE_COLOR,
         VertexAttributeValues::Float32x4(colors),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CHUNK_LEN, SEED, TUNNEL_COVER};
+
+    #[test]
+    fn a_cut_on_the_chunk_boundary_shares_its_far_lip() {
+        let world = World::new(SEED);
+        let seg = world.layout.next_of_type(SegmentType::Tunnel, 0.0);
+        let (entry, exit) = world.terrain.tunnel_span(&world.terrain.feature(&seg));
+        for z in [entry, exit] {
+            let rows = |start| rows_for(&world.terrain, &world.layout, start, start + CHUNK_LEN);
+            let prior = rows(z - CHUNK_LEN);
+            let end = prior.last().expect("end of cut");
+            let start = rows(z)[0];
+            assert!(end.portal_pair && !start.portal_pair);
+            assert_eq!((end.z, end.sample), (start.z, start.sample));
+            assert_eq!(end.z, z + 0.02);
+        }
+    }
+
+    #[test]
+    fn the_cutting_opens_the_skyline_only_above_the_track() {
+        let world = World::new(SEED);
+        let seg = world.layout.next_of_type(SegmentType::Tunnel, 0.);
+        let (_, exit) = world.terrain.tunnel_span(&world.terrain.feature(&seg));
+        let rows = vec![exit - 1., exit + 15., exit + 41.];
+        let cols = columns();
+        let mut horizon = Horizon {
+            values: vec![10.; rows.len() * cols.len()],
+            rows,
+        };
+        horizon.open_cutting(&world, &[exit]);
+        assert!(horizon.at(cols, 0., exit + 15.) < 1.);
+        assert_eq!(horizon.at(cols, 2.6, exit + 15.), 10.);
+        assert_eq!(horizon.at(cols, 0., exit - 1.), 10.);
+        assert_eq!(horizon.at(cols, 0., exit + 41.), 10.);
+    }
+
+    #[test]
+    fn both_cuts_keep_separate_hill_and_formation_rows() {
+        let world = World::new(SEED);
+        let seg = world.layout.next_of_type(SegmentType::Tunnel, 0.0);
+        let (entry, exit) = world.terrain.tunnel_span(&world.terrain.feature(&seg));
+        for (face, out) in [(entry, -1.0), (exit, 1.0)] {
+            let z0 = ((face - 0.1) / CHUNK_LEN).floor() * CHUNK_LEN;
+            let rows = rows_for(&world.terrain, &world.layout, z0, z0 + CHUNK_LEN);
+            let edge: Vec<_> = rows.iter().filter(|r| (r.z - face).abs() < 0.4).collect();
+            assert_eq!(edge.len(), 2, "terrain rows at portal {face}");
+            assert!(edge[1].portal_pair && !edge[0].portal_pair);
+            for (row, sign) in edge.iter().zip([-1.0, 1.0]) {
+                assert_eq!(row.z, face + sign * 0.02);
+                assert_eq!(row.sample, face + sign * 0.3);
+                let height = world
+                    .terrain
+                    .height(world.track.x_at(row.z), row.sample, true)
+                    - world.track.y_at(row.sample);
+                if sign == out {
+                    assert!(height < -0.7);
+                } else {
+                    assert!(height >= TUNNEL_COVER);
+                }
+            }
+        }
+    }
 }

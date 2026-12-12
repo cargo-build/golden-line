@@ -2,7 +2,11 @@
 use super::textures::{
     Sheet, decode_foliage, filtered_image, grass_atlas, luminance, tiling_image,
 };
-use crate::{sky, tod::Params};
+use crate::{
+    masonry::{Bore, Lining, Palette, Stone, Weather},
+    sky,
+    tod::Params,
+};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
@@ -10,6 +14,7 @@ use bevy::prelude::*;
 pub(super) struct WorldMaterials {
     pub ground: Handle<crate::ground::GroundMaterial>,
     pub track: Handle<crate::trackway::TrackMaterial>,
+    pub masonry: Palette,
     pub opaque: Handle<StandardMaterial>,
     pub leaves: Handle<StandardMaterial>,
     pub grass: Handle<StandardMaterial>,
@@ -22,6 +27,8 @@ pub(super) struct SurfaceAssets<'w> {
     water: ResMut<'w, Assets<sky::WaterMaterial>>,
     ground: ResMut<'w, Assets<crate::ground::GroundMaterial>>,
     track: ResMut<'w, Assets<crate::trackway::TrackMaterial>>,
+    stone: ResMut<'w, Assets<Stone>>,
+    lining: ResMut<'w, Assets<Lining>>,
     pub images: ResMut<'w, Assets<Image>>,
 }
 
@@ -48,7 +55,10 @@ impl SurfaceAssets<'_> {
 
         let ground_noise = sky_noise.clone();
         let decals = images.add(filtered_image(
-            include_bytes!("../../../../assets/textures/train-decals.png"),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/textures/train-decals.png"
+            )),
             "train decals",
             Sheet::Decals,
         ));
@@ -88,6 +98,14 @@ impl SurfaceAssets<'_> {
             sky_noise.clone(),
         ));
         let world_materials = WorldMaterials {
+            masonry: masonry(
+                images,
+                &mut self.stone,
+                &mut self.lining,
+                &sky_noise,
+                &slopes,
+                (ballast_albedo.clone(), ballast_slopes.clone()),
+            ),
             ground: self.ground.add(crate::ground::ground_material(
                 sky_params,
                 ground_noise.clone(),
@@ -110,6 +128,91 @@ impl SurfaceAssets<'_> {
             decals,
             sky_noise,
         }
+    }
+}
+
+fn masonry(
+    images: &mut Assets<Image>,
+    stone: &mut Assets<Stone>,
+    lining: &mut Assets<Lining>,
+    noise: &Handle<Image>,
+    slopes: &Handle<Image>,
+    ballast: (Handle<Image>, Handle<Image>),
+) -> Palette {
+    macro_rules! layer {
+        ($id:literal) => {{
+            let a = include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/textures/surface-albedo-",
+                $id,
+                ".png"
+            ));
+            let n = include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/textures/surface-normal-",
+                $id,
+                ".png"
+            ));
+            (
+                images.add(tiling_image(a, "masonry albedo")),
+                images.add(tiling_image(n, "masonry slopes")),
+            )
+        }};
+    }
+    let ivy = images.add(filtered_image(
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/textures/ivy.png"
+        )),
+        "portal ivy",
+        Sheet::Decals,
+    ));
+    let (brick, brick_slopes) = layer!(1);
+    let mut surface = |(sheet, slopes), base| {
+        stone.add(Stone {
+            base,
+            extension: Weather {
+                light: default(),
+                noise: noise.clone(),
+                sheet,
+                slopes,
+            },
+        })
+    };
+    let both = || StandardMaterial {
+        cull_mode: None,
+        double_sided: true,
+        ..default()
+    };
+    Palette {
+        wall: surface(layer!(0), default()),
+        dressed: surface(layer!(5), default()),
+        rock: surface(ballast, default()),
+        turf: surface(
+            (noise.clone(), slopes.clone()),
+            StandardMaterial {
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            },
+        ),
+        ivy: surface(
+            (ivy.clone(), slopes.clone()),
+            StandardMaterial {
+                base_color_texture: Some(ivy),
+                alpha_mode: AlphaMode::Mask(0.45),
+                ..both()
+            },
+        ),
+        straw: surface((noise.clone(), slopes.clone()), both()),
+        brick: lining.add(Lining {
+            base: both(),
+            extension: Bore {
+                light: default(),
+                noise: noise.clone(),
+                brick,
+                slopes: brick_slopes,
+            },
+        }),
     }
 }
 
