@@ -27,6 +27,8 @@ const PANEL: MeshVertexAttribute =
 pub fn gltf_plugin() -> GltfPlugin {
     // gltf-json removes the leading underscore from custom semantics.
     GltfPlugin::default()
+        .add_custom_vertex_attribute("BAKE", crate::saloon::BAKE)
+        .add_custom_vertex_attribute("SR", crate::saloon::SURFACE)
         .add_custom_vertex_attribute("SURF", SURFACE)
         .add_custom_vertex_attribute("PANEL", PANEL)
         .add_custom_vertex_attribute("GL", crate::glazing::PANE)

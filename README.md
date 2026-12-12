@@ -60,6 +60,12 @@ Capture waits for both the delay and the requested simulation time, then
 checks the terrain 600 m behind and 1,500 m ahead. The steam replays at
 60 Hz for a held take. For the
 sunset reference use `GOLDEN_LINE_FREEZE=3.0` and leave `GOLDEN_LINE_TOD` unset.
+
+For the two central-bay references use `GOLDEN_LINE_MODE=interior` and
+`GOLDEN_LINE_FREEZE=2.5`. The window seat uses `GOLDEN_LINE_TOD=0.135106383`
+to reach 0.14. For the view across the aisle, set
+`GOLDEN_LINE_PRESET=dusk-interior` and `GOLDEN_LINE_TOD=0.735151515` to reach 0.74.
+
 `GOLDEN_LINE_DEBUG_CAM=d,up,back,fov,td,tup,tback` puts the lens at metres
 behind the front buffer, sideways and up, looking at a point given the same
 way. Runs use the Intel Vulkan device headless when the NVIDIA driver is held

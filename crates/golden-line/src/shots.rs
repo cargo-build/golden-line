@@ -526,22 +526,35 @@ fn bridge_pose(train: &Train, ride: &Ride, state: &ShotState) -> ShotPose {
 }
 
 fn interior_pose(train: &Train, ride: &Ride) -> ShotPose {
-    let window = -0.0;
-    let u = smootherstep(0.0, 1.0, (ride.time / 11.0).fract());
-    let breathe = (ride.time * 0.55).sin() * 0.012;
-    let eye = Vec3::new(
-        0.6 - 0.03 * u,
-        1.28 + 1.25 + breathe,
-        window + 0.9 - 0.12 * u,
-    );
-    let aim = Vec3::new(1.08 - 0.03 * u, 2.14 + breathe, window - 0.98 + 0.16 * u);
+    static AISLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("GOLDEN_LINE_PRESET").is_ok_and(|preset| preset == "dusk-interior")
+    });
+    let (eye, aim, fov) = seat(*AISLE, ride.mode_time);
     let pose = train.vehicles[crate::consist::CAMERA_COACH].pose;
     ShotPose {
         position: pose.transform_point(eye),
         target: pose.transform_point(aim),
         up: pose.rotation * Vec3::Y,
-        fov: 60.0,
+        fov,
         interior: true,
+    }
+}
+
+fn seat(aisle: bool, time: f32) -> (Vec3, Vec3, f32) {
+    let u = smootherstep(0.0, 1.0, time / 11.0);
+    let breathe = (time * 0.55).sin() * 0.012;
+    if aisle {
+        (
+            Vec3::new(-0.4 + 0.08 * u, 2.59 + breathe, 0.8 - 0.12 * u),
+            Vec3::new(1.0, 2.295 + breathe * 0.5, -0.62 + 0.12 * u),
+            52.0,
+        )
+    } else {
+        (
+            Vec3::new(0.6 - 0.03 * u, 2.53 + breathe, 0.9 - 0.12 * u),
+            Vec3::new(1.08 - 0.03 * u, 2.14 + breathe, -0.98 + 0.16 * u),
+            60.0,
+        )
     }
 }
 
@@ -638,4 +651,15 @@ pub fn tunnel_light(world: &World, position: Vec3) -> (f32, f32) {
         smoothstep(0.0, 34.0, (position.z - a).min(b - position.z)),
         darkness,
     )
+}
+
+#[test]
+fn central_bay_seats_look_back_toward_the_window() {
+    for (aisle, lens) in [(true, 52.0), (false, 60.0)] {
+        let (eye, aim, fov) = seat(aisle, 2.5);
+        assert_eq!(eye.x < 0.0, aisle);
+        assert!(aim.x > eye.x && aim.z < eye.z);
+        assert_eq!(fov, lens);
+        assert_eq!(seat(aisle, 11.0).0.x, seat(aisle, 12.0).0.x);
+    }
 }

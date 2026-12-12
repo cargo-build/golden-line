@@ -5,7 +5,7 @@ use bevy::asset::embedded_asset;
 use bevy::gltf::GltfMaterialName;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{MeshVertexAttribute, MeshVertexBufferLayoutRef};
-use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
+use bevy::pbr::{MaterialPipeline, MaterialPipelineKey, MeshPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError, VertexFormat,
@@ -26,13 +26,16 @@ pub struct GlazingPlugin;
 impl Plugin for GlazingPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "src/", "glazing.wesl");
-        app.add_plugins(MaterialPlugin::<Glass>::default())
-            .add_systems(
-                Update,
-                (bind, light_panes, light_lenses, detail)
-                    .chain()
-                    .after(illuminate),
-            );
+        app.add_plugins((
+            MaterialPlugin::<Glass>::default(),
+            crate::saloon::SaloonPlugin,
+        ))
+        .add_systems(
+            Update,
+            (bind, light_panes, light_lenses, detail)
+                .chain()
+                .after(illuminate),
+        );
     }
 }
 
@@ -49,6 +52,8 @@ struct Glass {
     #[texture(5)]
     #[sampler(6)]
     inlay: Handle<Image>,
+    #[uniform(7)]
+    clear: u32,
 }
 
 impl Material for Glass {
@@ -58,12 +63,22 @@ impl Material for Glass {
     fn fragment_shader() -> ShaderRef {
         Self::vertex_shader()
     }
+    fn alpha_mode(&self) -> AlphaMode {
+        if self.clear == 1 {
+            AlphaMode::Blend
+        } else {
+            AlphaMode::Opaque
+        }
+    }
     fn specialize(
         _: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         layout: &MeshVertexBufferLayoutRef,
-        _: MaterialPipelineKey<Self>,
+        key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        if key.mesh_key.contains(MeshPipelineKey::BLEND_ALPHA) {
+            descriptor.primitive.cull_mode = None;
+        }
         let extra = layout.0.get_layout(&[PANE.at_shader_location(8)])?;
         descriptor.vertex.buffers[0]
             .attributes
@@ -76,36 +91,29 @@ impl Material for Glass {
 struct PaneLight(Entity);
 
 #[derive(Component)]
-struct NearInterior(bool);
+pub(crate) struct NearInterior(pub(crate) bool);
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn bind(
     mut commands: Commands,
     sheets: Res<Sheets>,
     server: Res<AssetServer>,
-    mut standard: ResMut<Assets<StandardMaterial>>,
     mut glass: ResMut<Assets<Glass>>,
-    panes: Query<
-        (
-            Entity,
-            &GltfMaterialName,
-            &ChildOf,
-            &MeshMaterial3d<StandardMaterial>,
-        ),
-        Added<GltfMaterialName>,
-    >,
+    panes: Query<(Entity, &GltfMaterialName, &ChildOf), Added<GltfMaterialName>>,
     parents: Query<&ChildOf>,
     roots: Query<&VehicleRoot>,
     names: Query<&Name>,
 ) {
-    for (entity, name, parent, base) in &panes {
+    for (entity, name, parent) in &panes {
         match name.0.as_str() {
-            "train-mapped-glass" => {
+            "train-mapped-glass" | "train-clear-glass" => {
+                let clear = name.0 == "train-clear-glass";
                 let Some(root) = parents.iter_ancestors(entity).find(|e| roots.contains(*e)) else {
                     continue;
                 };
                 let handle = glass.add(Glass {
                     light: default(),
+                    clear: u32::from(clear),
                     noise: sheets.noise.clone(),
                     wood: server.load("textures/train-wood.png"),
                     inlay: server.load("textures/train-inlay.png"),
@@ -114,21 +122,14 @@ fn bind(
                     .entity(entity)
                     .remove::<MeshMaterial3d<StandardMaterial>>()
                     .insert((MeshMaterial3d(handle), PaneLight(root), NotShadowCaster));
-                if names
+                if clear {
+                    commands.entity(entity).insert(NearInterior(true));
+                } else if names
                     .get(parent.parent())
                     .is_ok_and(|n| n.as_str() == "coach-far-glass")
                 {
                     commands.entity(entity).insert(NearInterior(false));
                 }
-            }
-            "train-clear-glass" => {
-                if let Some(mut pane) = standard.get_mut(&base.0) {
-                    pane.base_color = Color::linear_rgba(0.75, 0.82, 0.9, 0.1);
-                    pane.perceptual_roughness = 0.05;
-                }
-                commands
-                    .entity(entity)
-                    .insert((NearInterior(true), NotShadowCaster));
             }
             "train-lens" => {
                 if let Some(root) = parents.iter_ancestors(entity).find(|e| roots.contains(*e)) {
@@ -136,9 +137,6 @@ fn bind(
                         .entity(entity)
                         .insert((PaneLight(root), NotShadowCaster));
                 }
-            }
-            n if n.starts_with("saloon-") => {
-                commands.entity(entity).insert(NearInterior(true));
             }
             _ => {}
         }

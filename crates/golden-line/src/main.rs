@@ -18,6 +18,7 @@ mod livery;
 mod mesh;
 mod motion;
 mod plume;
+mod saloon;
 mod shadows;
 mod shots;
 mod sky;

@@ -23,6 +23,7 @@ struct Light {
 @group(3) @binding(4) var wood_sampler: sampler;
 @group(3) @binding(5) var inlay: texture_2d<f32>;
 @group(3) @binding(6) var inlay_sampler: sampler;
+@group(3) @binding(7) var<uniform> clear_pane: u32;
 
 struct Pane {
     @builtin(position) clip:vec4<f32>,
@@ -116,10 +117,32 @@ fn reflection(r:vec3<f32>) -> vec3<f32> {
     return mix(land,sky,smoothstep(trees - 0.012,trees + 0.012,r.y));
 }
 
+// Looking out, trace the room along the mirrored ray. The clear pane only
+// adds its reflection and dirt, leaving the fields visible through it.
+fn inside_glass(p:vec3<f32>, d:vec3<f32>, room:vec3<f32>) -> vec4<f32> {
+    let rim = pow(1.0-clamp(abs(d.x),0.0,1.0),5.0);
+    let frame = abs(vec2<f32>(bay(p.z),p.y-2.51))-vec2<f32>(0.64,0.36);
+    let edge = length(max(frame,vec2<f32>(0.0)))+min(max(frame.x,frame.y),0.0)-0.11;
+    let blot = noise_at(p.zy*vec2<f32>(1.9,2.7)).g*1.5*(noise_at(p.zy*vec2<f32>(7.1,6.3)).b+0.45);
+    let low = 1.0-smoothstep(2.04,2.46,p.y);
+    let dirt = min(smoothstep(-0.19,0.005,edge)*blot*(low*0.9+0.55),1.0)*0.2;
+    let night = smoothstep(0.4,0.95,light.vehicle.y)*light.vehicle.x;
+    let mirror = rim*0.55+0.042+noise_at(p.zy*vec2<f32>(0.9,1.7)).g*0.012+night*0.062;
+    let dust = (light.horizon_sun.rgb+light.mid.rgb)*0.15*light.vehicle.x+WARM*light.vehicle.y*0.035;
+    let blue = (light.mid.rgb+light.zenith.rgb)*0.31;
+    let alpha = clamp(mirror+dirt+night*0.2,0.001,0.9);
+    // The mapped room is exposed for an exterior viewer. Only a faint image
+    // of its lit lamps and cloth reaches a seated passenger after dark.
+    let reflected = room * mix(1.0,0.055,night);
+    return vec4<f32>((reflected*mirror+dust*dirt+blue*night*0.2)/alpha,alpha);
+}
+
 @fragment
 fn fragment(input:Pane) -> FragmentOutput {
     let p = input.local;
-    let dir = normalize(p - input.eye);
+    let incoming = normalize(p - input.eye);
+    let inside = clear_pane == 1u && incoming.x * p.x > 0.0;
+    let dir = select(incoming,incoming*vec3<f32>(-1.0,1.0,1.0),inside);
     let d = select(dir,vec3<f32>(0.0001),abs(dir) < vec3<f32>(0.0001));
     let side = sign(p.x);
     let win_z = input.info.x;
@@ -195,6 +218,11 @@ fn fragment(input:Pane) -> FragmentOutput {
         }
     }
 
+    var out:FragmentOutput;
+    if inside {
+        out.color = inside_glass(p,d,c);
+        return out;
+    }
     let night = smoothstep(0.3,0.95,lamps);
     let wz = p.z - win_z;
     let blind_y = mix(3.05,2.62,step(0.64,rnd2) * ((rnd2 - 0.64) * 2.2 + 0.2));
@@ -231,7 +259,10 @@ fn fragment(input:Pane) -> FragmentOutput {
     let fresnel = min(pow(1.0 - facing,3.4) * 0.86 + (1.0 - lamps * 0.65) * 0.17,
         mix(1.0,0.28,night)) + step(1.5,kind) * (1.0 - night) * 0.07;
     let glint = pow(max(dot(r,light.direction.xyz),0.0),700.0) * light.sun.rgb * (9.0 / max(0.05,light.sun.w));
-    var out:FragmentOutput;
+    if clear_pane == 1u {
+        out.color = vec4<f32>(reflection(r)*open,pow(1.0-facing,5.0)*0.86+0.13);
+        return out;
+    }
     out.color = vec4<f32>(mix(c,reflection(r) * open,fresnel) + glint,1.0);
     return out;
 }
