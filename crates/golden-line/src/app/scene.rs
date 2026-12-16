@@ -95,7 +95,12 @@ pub(super) fn setup(
 }
 
 fn opening(world: &World) -> (Ride, ShotState) {
-    let s_start = world.track.s_of_z_at(START_Z);
+    // `GOLDEN_LINE_START_Z` opens the ride at another world depth, for captures.
+    let start_z = std::env::var("GOLDEN_LINE_START_Z")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(START_Z);
+    let s_start = world.track.s_of_z_at(start_z);
 
     let mode = match std::env::var("GOLDEN_LINE_MODE").as_deref() {
         Ok("trackside") => CameraMode::Trackside,

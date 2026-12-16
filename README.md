@@ -56,6 +56,9 @@ the time of day, `GOLDEN_LINE_CAPTURE_AFTER=<seconds>` changes the delay, and
 `GOLDEN_LINE_BRIDGE_CLOSE=1` places the bridge camera nearer the masonry.
 `GOLDEN_LINE_PRESET=sunset` composes the opening again at sunset,
 `GOLDEN_LINE_FREEZE=<seconds>` holds the ride and crop wind at that moment.
+`GOLDEN_LINE_START_Z=<metres>` opens the ride at another world depth, for
+captures elsewhere on the line; `GOLDEN_LINE_FREEZE=0` holds the train
+there.
 Capture waits for both the delay and the requested simulation time, then
 checks the terrain 600 m behind and 1,500 m ahead. The steam replays at
 60 Hz for a held take. For the

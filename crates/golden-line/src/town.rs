@@ -43,6 +43,7 @@ pub struct Lamp {
 #[derive(Clone, Debug)]
 pub struct Station {
     pub side: f32,
+    /// World `z` of the station's centre.
     pub zc: f32,
     pub platform_len: f32,
     pub platform_inner: f32,
@@ -68,6 +69,7 @@ pub struct Church {
 #[derive(Clone, Debug)]
 pub struct TownPlan {
     pub name: String,
+    /// World `z` of the town's centre.
     pub zc: f32,
     pub station: Station,
     pub streets: Vec<Street>,

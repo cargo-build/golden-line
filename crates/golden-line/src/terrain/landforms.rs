@@ -234,7 +234,7 @@ impl Terrain {
     fn station(&self, plan: &TownPlan, x: f32, z: f32, d: f32, mut h: f32) -> f32 {
         let m = smoothstep(310.0, 185.0, (z - plan.zc).abs()) * smoothstep(255.0, 150.0, d.abs());
         if m > 0.0 {
-            let flat = plan.station.zc - 0.62
+            let flat = self.track.y_at(plan.zc) - 0.62
                 + 0.22 * self.noise.noise2(x / 42.0, z / 42.0)
                 + 3.5 * smoothstep(75.0, 245.0, d.abs()) * self.noise.fbm(x / 120.0, z / 120.0, 2);
             h = lerp(h, flat, m);

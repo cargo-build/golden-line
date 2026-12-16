@@ -33,6 +33,29 @@ fn heights_match_the_reference_world() {
 }
 
 #[test]
+fn town_ground_is_levelled_to_its_track_elevation() {
+    let (_layout, track, terrain) = world();
+    // Values generated with the reference `createWorld(1927)`: the first station
+    // and the fourth, `d` metres from the line at world `z`.
+    let cases = [
+        (5150.0, 20.0, -0.014_736_8),
+        (5150.0, -60.0, -0.034_878_4),
+        (5090.0, -240.0, -8.397_162),
+        (21_388.5, 20.0, 2.174_116_7),
+        (21_388.5, -120.0, 1.773_023_8),
+        (21_328.5, 60.0, 2.181_881),
+        (21_238.5, -240.0, 2.896_420_5),
+    ];
+    for (z, d, expected) in cases {
+        let h = terrain.height(track.x_at(z) + d, z, false);
+        assert!(
+            (h - expected).abs() < 0.005,
+            "ground at z {z}, d {d}: {h} vs {expected}"
+        );
+    }
+}
+
+#[test]
 fn opening_is_wheat_and_the_lake_has_water() {
     let (_layout, track, terrain) = world();
     let x = track.x_at(1675.0) + 30.0;
