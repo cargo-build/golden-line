@@ -23,7 +23,7 @@ from `target/<profile>/`, or `assets/` beside an installed binary.
 | `H` | photo mode: hides the HUD and holds the camera still |
 | drag with the left mouse button | look around (outside director and photo mode) |
 | `Esc` | leave photo mode |
-| `M` | mute or resume sound; the first input also starts audio |
+| `M` | start, mute or resume sound; the sound is off until `M` presses |
 
 ## Build and run
 

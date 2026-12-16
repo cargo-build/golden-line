@@ -1,5 +1,6 @@
 //! A small synthesised soundtrack: wind, rolling rumble and rail joints. The
-//! upstream builds a full Web Audio graph; this keeps one generated loop.
+//! upstream builds a full Web Audio graph; this keeps one generated loop,
+//! silent until `M` presses.
 
 use std::sync::Arc;
 
@@ -13,12 +14,6 @@ const TAU: f32 = std::f32::consts::TAU;
 const SAMPLE_RATE: u32 = 44_100;
 const SECONDS: u32 = 6;
 
-#[derive(Resource, Default)]
-pub struct SoundState {
-    pub started: bool,
-    pub muted: bool,
-}
-
 pub fn setup(mut commands: Commands, mut sources: ResMut<Assets<AudioSource>>) {
     let bytes = synth_track();
     let source = sources.add(AudioSource {
@@ -31,37 +26,24 @@ pub fn setup(mut commands: Commands, mut sources: ResMut<Assets<AudioSource>>) {
             .muted(),
         SoundTrack,
     ));
-    commands.insert_resource(SoundState {
-        started: false,
-        muted: true,
-    });
 }
 
 #[derive(Component)]
 pub struct SoundTrack;
 
+/// Only `M` opens and closes the sound; no other input starts it.
 pub fn handle(
     keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    mut state: ResMut<SoundState>,
+    mut audible: Local<bool>,
     mut sinks: Query<&mut AudioSink, With<SoundTrack>>,
 ) {
-    let interacted =
-        keys.get_just_pressed().next().is_some() || mouse.just_pressed(MouseButton::Left);
-    if interacted && !state.started {
-        state.started = true;
-        state.muted = false;
-        for mut sink in &mut sinks {
-            sink.unmute();
-        }
-    }
     if keys.just_pressed(KeyCode::KeyM) {
-        state.muted = !state.muted;
+        *audible = !*audible;
         for mut sink in &mut sinks {
-            if state.muted {
-                sink.mute();
-            } else {
+            if *audible {
                 sink.unmute();
+            } else {
+                sink.mute();
             }
         }
     }
